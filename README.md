@@ -71,7 +71,12 @@ and Music keeps whatever case a path had when the track was added.
 
 `check_app/build_check_app.sh` builds `~/Applications/Music Library Check.app` and a launchd
 agent that opens it at 3:00 AM. The app opens Music in the background if needed (then waits 15
-minutes so it can sync and save its database), runs `library-check`, and posts a notification. Output is appended to
+minutes so it can sync and save its database), runs `library-check --notify`, which compares the library with the previous night. If a file or track of yours
+is gone, or the check fails, a window stays on screen until you dismiss it (a notification could be
+silenced by Focus); otherwise it is silent. To get alerts by email too, set
+`alert_email` to your Gmail address in config.json and store an app password (see `email_alert` in `sync_check.py`).
+Each loss gets a folder in
+`<data>/breakages/` with the manifest before, the manifest after, and the list of losses. Output is appended to
 `<data>/snapshots/library-check.log`. Snapshot TSVs older than 14 days are deleted.
 
 It needs no Accessibility or Automation permission, only access to Music's library folder, which

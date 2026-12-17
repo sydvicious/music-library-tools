@@ -22,6 +22,8 @@ Decoded content is a tree of tagged records: 4-byte tag, u32 header length, u32 
       0x0c album artist  (other strings are UTF-16LE)
   'lpma' playlist: 'boma' 0xc8 name (UTF-16LE), 'boma' 0xda items, each an 'IPfa' with the
       track's persistent ID at +16. The first playlist ('####!####') is the master library.
+      Music 1.7.3 (macOS 27.3) stores the master playlist's items as 'boma' 0xce / 'ipfa' instead,
+      with the persistent ID at +20.
 Tracks that are not in the master playlist are 'ghosts': records Music keeps (for example,
 deleted tracks it hasn't finished syncing with iCloud) but never shows.
 """
@@ -97,10 +99,14 @@ def parse(b):
                 ln = struct.unpack_from('<I', b, j + 24)[0]; name = b[j+36:j+36+ln].decode('utf-16-le', 'replace')
             elif st == 0xda and b[j+20:j+24] == b'IPfa':
                 items.append('%016X' % struct.unpack_from('<Q', b, j + 36)[0])
+            elif st == 0xce and b[j+20:j+24] == b'ipfa':   # master playlist since Music 1.7.3
+                items.append('%016X' % struct.unpack_from('<Q', b, j + 40)[0])
         pls.append((name, items))
         i += tl
     if not tracks or not pls: raise ValueError('no tracks or playlists found — format changed?')
     master = set(pls[0][1])
+    if not master & tracks.keys():
+        raise ValueError(f'{len(tracks)} track records but none in the master playlist — format changed?')
     for pid, t in tracks.items():
         t['visible'] = pid in master
         u = t.get('url', '')

@@ -9,6 +9,7 @@ Each setting comes from (first match wins): an environment variable, the JSON co
   reports        MLT_REPORTS      <data>/reports                 dated reports
   recovery_dir   MLT_RECOVERY     <reports>                      backup-recovery work files
   primary_mac    MLT_PRIMARY_MAC  (none)                         computer name whose recoveries go to <data>/Recovered
+  alert_email    MLT_ALERT_EMAIL  (none)                         Gmail address alerts are sent from and to
 
 Example config.json:
   {"library": "~/Music/iTunes/iTunes Media", "data": "~/Music/Recovered",
@@ -32,6 +33,7 @@ DATA         = _get('data', 'MLT_DATA', '~/Music/Library Tools')
 REPORTS      = _get('reports', 'MLT_REPORTS', os.path.join(DATA, 'reports'))
 RECOVERY_DIR = _get('recovery_dir', 'MLT_RECOVERY', REPORTS)
 PRIMARY_MAC  = _get('primary_mac', 'MLT_PRIMARY_MAC', '')
+ALERT_EMAIL  = _get('alert_email', 'MLT_ALERT_EMAIL', '')
 DB           = os.path.join(DATA, 'audio-hashes.sqlite')
 SNAPS        = os.path.join(DATA, 'snapshots')
 USER         = os.environ.get('USER') or os.path.basename(os.path.expanduser('~'))

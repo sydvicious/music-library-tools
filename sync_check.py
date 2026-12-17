@@ -7,6 +7,7 @@
   sync_check.py merge <folder> disk.tsv db.tsv [music.tsv]
   sync_check.py check <folder> <source> [music.tsv]  snapshot disk + db, then merge
   sync_check.py paths                                print the configured paths as JSON
+  sync_check.py test-email                           send a test alert to the configured address
   sync_check.py library-check [--no-musicdb] [--export | --xml Library.xml] [--notify]
   sync_check.py manifest OUT.tsv   known-good file list of the media folder's Music folder (used by backup_music.sh)
         the whole check for the Music library: lite hash, Music's view (read from its database
@@ -114,6 +115,7 @@ def snapshot_musicdb(out=None):
     path = write_sorted(rows, musicdb.HEADER[:-1], out or os.path.join(SNAPS, f'music-db-{stamp()}.tsv'))
     return path, ghosts, mtime
 
+LAST_REPORT = []   # rows of the latest merge report: (class, path, present, pid, detail)
 GHOSTS = {}   # path key -> deleted Music record, filled by snapshot_musicdb
 
 def xml_pids(xml):
@@ -203,6 +205,7 @@ def merge(folder, disk_tsv, db_tsv, music_tsv=None):
     for kind, d in nofile_rows:
         counts[kind] += 1; report.append((kind, '', 'M', d.get('pid', ''), describe(d)))
 
+    LAST_REPORT[:] = report
     out = os.path.join(REPORTS, f'{datetime.date.today().isoformat()} Sync Check.tsv')
     with open(out, 'w', encoding='utf-8') as f:
         f.write('class\tpath\tpresent\tpid\tdetail\n')
@@ -241,8 +244,100 @@ def write_manifest(out, root=None):
     os.replace(out + '.tmp', out)
     return n
 
-def notify(title, msg):
-    subprocess.run(['osascript', '-e', f'display notification {json.dumps(msg, ensure_ascii=False)} with title {json.dumps(title, ensure_ascii=False)}'])
+def email_alert(title, msg):
+    """Send the alert from and to the configured Gmail address. The app password is in the login keychain:
+         security add-generic-password -U -s music-library-tools -a YOU@gmail.com -T /usr/bin/security -w
+    A failure is only logged, so it can't stop the check or the on-screen alert."""
+    addr = C.ALERT_EMAIL
+    if not addr: return
+    try:
+        r = subprocess.run(['/usr/bin/security', 'find-generic-password', '-s', 'music-library-tools', '-a', addr, '-w'],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode != 0: print('email: not sent, no app password in the keychain', flush=True); return
+        import smtplib, ssl, socket
+        from email.message import EmailMessage
+        m = EmailMessage(); m['From'] = m['To'] = addr; m['Subject'] = title
+        m.set_content(f'{msg}\n\nSent by music-library-tools on {C.PRIMARY_MAC or socket.gethostname()}.')
+        with smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=30, context=ssl.create_default_context()) as g:
+            g.login(addr, r.stdout.strip().replace(' ', '')); g.send_message(m)
+        print('email: sent', flush=True)
+    except Exception as e:
+        print(f'email: not sent ({type(e).__name__})', flush=True)
+
+def alert(title, msg, reveal=None):
+    """A window that stays up until it is dismissed, so Focus can't hide it. Doesn't wait for the click."""
+    q = lambda x: json.dumps(x, ensure_ascii=False)
+    script = f'display alert {q(title)} message {q(msg)} as critical'
+    if reveal:
+        script = (f'set r to {script} buttons {{"Show Details", "OK"}} default button "OK"\n'
+                  f'if button returned of r is "Show Details" then do shell script "/usr/bin/open -t " & quoted form of {q(reveal)}')
+    subprocess.Popen(['/usr/bin/osascript', '-e', script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    email_alert(title, msg + (f'\n\nDetails: {reveal}' if reveal else ''))
+
+# The nightly run compares the library with the previous nightly run. This catches what the three-way
+# merge can't: a file deleted along with its track disappears from disk, database and Music alike.
+STATE = os.path.join(SNAPS, 'last-state.json')
+BREAKAGES = os.path.join(C.DATA, 'breakages')     # <date-time>/before.tsv, after.tsv, losses.tsv per loss; never cleaned up
+ALERT_CLASSES = ('missing', 'removed-by-music', 'cloud-only')
+
+def make_state(db_tsv, music_tsv, report):
+    rd = lambda p: csv.DictReader(open(p, encoding='utf-8', newline=''), delimiter='\t', quoting=csv.QUOTE_NONE)
+    return {'when': f'{datetime.datetime.now():%Y-%m-%d %H:%M}',
+            'files': {r['path']: r['audio_md5'] for r in rd(db_tsv)},
+            # Your own tracks only; Apple Music items (cloud = 1) come and go.
+            'tracks': {r['pid']: [r['path'], describe(r)] for r in rd(music_tsv) if r['cloud'] == '0'},
+            'problems': [[r[0], r[1], r[3], r[4]] for r in report if r[0] in ALERT_CLASSES]}
+
+def find_losses(old, new):
+    """[(what, path, detail)] for everything in `old` that is gone or newly broken in `new`."""
+    key = lambda p: pkey(p).decode('utf-8')
+    losses = []
+    files = {key(p) for p in new['files']}; hashes = {h for h in new['files'].values() if h}
+    for p, h in old['files'].items():
+        if key(p) not in files:
+            # Same audio elsewhere in the library: moved, renamed, or one copy of a duplicate.
+            if h and h in hashes: continue
+            losses.append(('file gone', p, ''))
+    track_paths = {key(p) for p, _ in new['tracks'].values() if p}
+    for pid, (p, d) in old['tracks'].items():
+        # A re-added track has a new ID but the same file.
+        if pid not in new['tracks'] and not (p and key(p) in track_paths): losses.append(('track gone from Music', p, d))
+    known = {(c, pid or key(p)) for c, p, pid, _ in old['problems']}
+    for c, p, pid, d in new['problems']:
+        if (c, pid or key(p)) not in known: losses.append(('new problem: ' + c, p, d))
+    return losses
+
+def write_state_manifest(state, out):
+    """One row per file or track: path, audio MD5, Music's persistent ID, description."""
+    key = lambda p: pkey(p).decode('utf-8')
+    by_path = {key(p): (pid, d) for pid, (p, d) in state['tracks'].items() if p}
+    rows = [(p, h, *by_path.pop(key(p), ('', ''))) for p, h in state['files'].items()]
+    rows += [(p, '', pid, d) for pid, (p, d) in state['tracks'].items() if not p or key(p) in by_path]
+    with open(out, 'w', encoding='utf-8') as f:
+        f.write(f"# library at {state['when']}\npath\taudio_md5\tpid\ttrack\n")
+        for r in sorted(rows, key=lambda r: pkey(r[0])): f.write('\t'.join(r) + '\n')
+
+def report_losses(new):
+    """Compare with the previous nightly run, log and show any losses, then make this run the baseline."""
+    try:
+        with open(STATE, encoding='utf-8') as f: old = json.load(f)
+    except FileNotFoundError: old = None
+    losses = find_losses(old, new) if old else []
+    if losses:
+        folder = os.path.join(BREAKAGES, f'{datetime.datetime.now():%Y-%m-%d-%H%M%S}'); os.makedirs(folder)
+        write_state_manifest(old, os.path.join(folder, 'before.tsv'))
+        write_state_manifest(new, os.path.join(folder, 'after.tsv'))
+        details = os.path.join(folder, 'losses.tsv')
+        with open(details, 'w', encoding='utf-8') as f:
+            f.write(f"# between {old['when']} and {new['when']}\nwhat\tpath\tdetail\n" + ''.join('\t'.join(l) + '\n' for l in losses))
+        items = list(dict.fromkeys(os.path.basename(p) or d for _, p, d in losses))
+        more = f'\n…and {len(items) - 8} more' if len(items) > 8 else ''
+        kinds = ', '.join(f'{k}: {n}' for k, n in Counter(l[0] for l in losses).items())
+        alert(f'Music library: {len(items)} item(s) disappeared', f"Since {old['when']}. {kinds}\n\n" + '\n'.join(items[:8]) + more, details)
+    with open(STATE + '.tmp', 'w', encoding='utf-8') as f: json.dump(new, f, ensure_ascii=False)
+    os.replace(STATE + '.tmp', STATE)
+    return losses
 
 def library_check(xml=None, export=False, do_notify=False, use_musicdb=False):
     """One command: hash new/changed files, get Music's view, snapshot disk + db, merge.
@@ -263,7 +358,7 @@ def library_check(xml=None, export=False, do_notify=False, use_musicdb=False):
             msg = 'Music export failed: ' + (r.stderr.strip() or r.stdout.strip())[:200]
             say(msg)
             if not use_musicdb:
-                if do_notify: notify('Music library check FAILED', msg)
+                if do_notify: alert('Music library check FAILED', msg)
                 sys.exit(1)
             notes.append('XML export failed')
         else:
@@ -278,11 +373,12 @@ def library_check(xml=None, export=False, do_notify=False, use_musicdb=False):
         except Exception as e:
             msg = f'Reading Library.musicdb failed ({e}); the format may have changed'
             say(msg); notes.append('musicdb unreadable')
-            if do_notify: notify('Music library check: database format changed?', msg[:200])
+            if do_notify: alert('Music library check could not read Music', msg[:300] + '\n\nThis does not mean that tracks are missing. Nothing was compared.')
             mtsv = None
         if mtsv:
             say(f'Music database: saved {datetime.datetime.fromtimestamp(saved):%Y-%m-%d %H:%M}, {ghosts} ghost records')
-            counts = merge(LIBRARY, snapshot_disk(LIBRARY), snapshot_db('library'), mtsv)
+            dbtsv = snapshot_db('library')
+            counts = merge(LIBRARY, snapshot_disk(LIBRARY), dbtsv, mtsv)
             if xml and xml_age is not None and xml_age <= 60:
                 # Cross-check: same tracks in the library according to both sources?
                 import csv
@@ -300,6 +396,9 @@ def library_check(xml=None, export=False, do_notify=False, use_musicdb=False):
         if not xml: sys.exit('library-check needs --musicdb, --xml PATH or --export')
         counts = merge(LIBRARY, snapshot_disk(LIBRARY), snapshot_db('library'), snapshot_music_xml(xml))
         if xml_age > 60: notes.append(f'Music export failed; used the library XML from {xml_age/60:.0f} h ago')
+    if do_notify and use_musicdb and mtsv:
+        losses = report_losses(make_state(dbtsv, mtsv, LAST_REPORT))
+        say(f'Compared with the previous night: {len(losses)} loss(es)')
     problems = {k: v for k, v in counts.items() if k not in ('ok', 'cache-gone', 'no-file', 'extra-gone')}
     summary = ', '.join(f'{k} {v}' for k, v in sorted(problems.items())) or 'all in sync'
     if notes: summary = '; '.join(notes) + '. ' + summary
@@ -308,12 +407,6 @@ def library_check(xml=None, export=False, do_notify=False, use_musicdb=False):
     if removed: say(f'cleanup: removed {removed} snapshot/report files older than {KEEP_DAYS} days')
     with open(os.path.join(SNAPS, 'library-check.log'), 'a') as f:
         f.write(f'--- {t0:%Y-%m-%d %H:%M:%S}\n' + '\n'.join(log) + '\n')
-    if do_notify:
-        if counts.get('removed-by-music'):
-            notify('Music REMOVED tracks from your library',
-                   f"{counts['removed-by-music']} file(s) still on disk; see the Sync Check report. " + summary)
-        else:
-            notify('Music library check', summary)
     return problems
 
 KEEP_DAYS = 14
@@ -347,9 +440,13 @@ if __name__ == '__main__':
     elif len(a) in (4, 5) and a[0] == 'merge': merge(a[1], a[2], a[3], a[4] if len(a) > 4 else None)
     elif a and a[0] == 'paths':
         print(json.dumps({'repo': C.REPO, 'library': C.LIBRARY, 'data': C.DATA, 'reports': C.REPORTS, 'snaps': C.SNAPS, 'db': C.DB}))
+    elif a and a[0] == 'test-email': email_alert('Music library: test email', 'This is a test. Nothing is wrong.')
     elif a and a[0] == 'library-check':
         xml = a[a.index('--xml') + 1] if '--xml' in a else None
-        library_check(xml, export='--export' in a, do_notify='--notify' in a, use_musicdb='--no-musicdb' not in a)
+        try: library_check(xml, export='--export' in a, do_notify='--notify' in a, use_musicdb='--no-musicdb' not in a)
+        except Exception as e:
+            if '--notify' in a: alert('Music library check FAILED', f'{type(e).__name__}: {e}'[:300])
+            raise
     elif len(a) in (3, 4) and a[0] == 'check':
         merge(a[1], snapshot_disk(a[1]), snapshot_db(a[2]), a[3] if len(a) > 3 else None)
     else: sys.exit(__doc__)
