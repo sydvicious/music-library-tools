@@ -9,6 +9,9 @@
   sync_check.py paths                                print the configured paths as JSON
   sync_check.py test-email                           send a test alert to the configured address
   sync_check.py library-check [--no-musicdb] [--export | --xml Library.xml] [--notify]
+  sync_check.py not-in-icloud [HOST]   list your files iCloud doesn't carry to your other Macs (to
+        <reports>/Not in iCloud.txt, relative to the library) and print the rsync command that
+        copies them to another Mac from this one (HOST: this Mac's name there; default <LocalHostName>.local)
   sync_check.py manifest OUT.tsv   known-good file list of the media folder's Music folder (used by backup_music.sh)
         the whole check for the Music library: lite hash, Music's view (read from its database
         file directly by default, Music can be closed; --no-musicdb turns that off; --export drives File > Export Library; with both, the
@@ -469,6 +472,39 @@ def library_check(xml=None, export=False, do_notify=False, use_musicdb=False):
         f.write(f'--- {t0:%Y-%m-%d %H:%M:%S}\n' + '\n'.join(log) + '\n')
     return problems
 
+OWN_ICLOUD_STATUS = ('1', '2', '3')   # purchased, matched, uploaded: iCloud carries these
+
+def not_in_icloud(rows, root):
+    """Paths, relative to root, of your files that iCloud doesn't carry to your other Macs: tracks
+    with a file inside root that aren't Apple Music and whose iCloud status isn't purchased, matched
+    or uploaded. Videos count, whatever the 'cloud' column says.
+    rows: Music snapshot rows (dicts with path, cloud_status, kind)."""
+    prefix = root.rstrip('/') + '/'
+    return sorted({r['path'][len(prefix):] for r in rows
+                   if r.get('cloud_status') not in APPLE_MUSIC_STATUS and r.get('path', '').startswith(prefix)
+                   and r.get('cloud_status') not in OWN_ICLOUD_STATUS and r.get('kind') not in EXTRA_KINDS})
+
+NOT_IN_ICLOUD = os.path.join(REPORTS, 'Not in iCloud.txt')
+
+def write_not_in_icloud(host=None):
+    import musicdb
+    b, _ = musicdb.decode(); tracks, _ = musicdb.parse(b)
+    rows = [dict(zip(musicdb.HEADER, r)) for r in musicdb.rows(tracks) if r[-1] == '1']
+    paths = not_in_icloud(rows, LIBRARY)
+    with open(NOT_IN_ICLOUD, 'w', encoding='utf-8') as f: f.write(''.join(p + '\n' for p in paths))
+    sizes = sum(os.path.getsize(os.path.join(LIBRARY, p)) for p in paths if os.path.exists(os.path.join(LIBRARY, p)))
+    print(f'{len(paths)} files ({sizes / 1e9:.1f} GB) -> {NOT_IN_ICLOUD}')
+    host = host or subprocess.run(['scutil', '--get', 'LocalHostName'], capture_output=True, text=True).stdout.strip() + '.local'
+    print("On another Mac, in the top folder of its media library, copy them from this one with:")
+    print(rsync_command(host, LIBRARY, os.path.expanduser('~'), NOT_IN_ICLOUD))
+
+def rsync_command(host, library, home, file_list):
+    """The rsync command that copies file_list's files from library on host into the current folder.
+    The list is in iCloud Drive, at the same place under the other Mac's home."""
+    remote = os.path.relpath(library, home).replace(' ', '\\ ')   # the remote shell splits on spaces
+    lst = '$HOME/' + os.path.relpath(file_list, home)
+    return f'/usr/bin/rsync --progress -av --files-from="{lst}" "{host}:{remote}/" ./'
+
 def result_line(counts, notes):
     problems = {k: v for k, v in counts.items() if k not in ('ok', 'no-file', *NOT_REPORTED) and v}
     summary = ', '.join(f'{k} {v}' for k, v in sorted(problems.items())) or 'all in sync'
@@ -542,6 +578,7 @@ if __name__ == '__main__':
     elif len(a) in (4, 5) and a[0] == 'merge': merge(a[1], a[2], a[3], a[4] if len(a) > 4 else None)
     elif a and a[0] == 'paths':
         print(json.dumps({'repo': C.REPO, 'library': C.LIBRARY, 'data': C.DATA, 'reports': C.REPORTS, 'snaps': C.SNAPS, 'db': C.DB}))
+    elif a and a[0] == 'not-in-icloud': write_not_in_icloud(a[1] if len(a) > 1 else None)
     elif a and a[0] == 'test-email': email_alert('Music library: test email', 'This is a test. Nothing is wrong.')
     elif a and a[0] == 'library-check':
         xml = a[a.index('--xml') + 1] if '--xml' in a else None

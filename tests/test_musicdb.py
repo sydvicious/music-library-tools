@@ -130,3 +130,45 @@ class Length(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class MissingFiles(unittest.TestCase):
+    """Tracks Music would mark missing on this Mac: in the library, with a file location, and no
+    file there. Apple Music, cleared Apple Music caches and iTunes LP bundles aren't listed."""
+
+    def t(self, path, status=3, kind='MPEG-4 video file', visible=True, title='x'):
+        return {'pid': title, 'path': path, 'cloud_status': status, 'kind': kind, 'visible': visible,
+                'title': title, 'artist': 'A', 'album': 'B'}
+
+    def missing(self, *tracks, on_disk=()):
+        return [t['pid'] for t in M.missing_files({t['pid']: t for t in tracks}, exists=lambda p: p in on_disk)]
+
+    def test_a_file_that_isnt_there_is_listed(self):
+        self.assertEqual(self.missing(self.t('/m/a.m4v', 4, title='a')), ['a'])
+
+    def test_a_file_that_is_there_is_not(self):
+        self.assertEqual(self.missing(self.t('/m/a.m4v', title='a'), on_disk=('/m/a.m4v',)), [])
+
+    def test_a_track_with_no_file_location_is_not_listed(self):
+        # iCloud tracks not downloaded to this Mac, radio stations
+        self.assertEqual(self.missing(self.t('', 3, title='a')), [])
+
+    def test_a_track_not_in_the_library_is_not_listed(self):
+        self.assertEqual(self.missing(self.t('/m/a.m4v', visible=False, title='a')), [])
+
+    def test_apple_music_is_not_listed(self):
+        self.assertEqual(self.missing(self.t('/m/a.m4p', M.SUBSCRIPTION, 'Apple Music AAC audio file', title='a'),
+                                      self.t('/m/b.m4p', M.NO_LONGER_AVAILABLE, 'AAC audio file', title='b')), [])
+
+    def test_a_cleared_apple_music_cache_is_not_listed(self):
+        self.assertEqual(self.missing(self.t('/m/Apple Music/x.movpkg/', 0, 'HLS media', title='a'),
+                                      self.t('/m/Apple Music/y.movpkg/', 0, 'MPEG-4 audio file', title='b')), [])
+
+    def test_an_itunes_lp_bundle_is_not_listed(self):
+        self.assertEqual(self.missing(self.t('/m/LP.itlp/', 0, 'iTunes LP', title='a')), [])
+
+    def test_a_track_with_no_kind_is_listed(self):
+        self.assertEqual(self.missing(self.t('/m/a.m4a', 2, '', title='a')), ['a'])
+
+    def test_sorted_by_path(self):
+        self.assertEqual(self.missing(self.t('/m/b.m4v', title='b'), self.t('/m/a.m4v', title='a')), ['a', 'b'])

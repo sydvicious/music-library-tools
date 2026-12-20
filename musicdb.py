@@ -4,6 +4,9 @@
   musicdb.py tracks [out.tsv]       one row per track (same columns as music-dump, plus 'visible')
   musicdb.py summary                counts: tracks, visible, ghosts, playlists
   musicdb.py playlists              playlist names and sizes
+  musicdb.py missing                tracks whose file isn't on this Mac (what Music marks missing,
+                                    found without playing anything); Apple Music, cleared Apple
+                                    Music caches and iTunes LP bundles are left out
   musicdb.py watch [PID ...]         record whether these tracks are in the library (adds PIDs to the
                                     watch list); with no PIDs, check the list. Logs to
                                     <data>/snapshots/watch.log and notifies when one turns into a ghost.
@@ -134,6 +137,16 @@ def is_yours(kind, status):
     if status in APPLE_MUSIC_STATUS: return False
     return bool(LOCAL_KIND.match(kind)) or (status in OWN_STATUS and kind not in NOT_MUSIC)
 
+BUNDLE_KINDS = ('iTunes LP', 'iTunes Extras')
+
+def missing_files(tracks, exists=os.path.exists):
+    """Tracks in the library with a file location and no file there, sorted by path."""
+    return sorted((t for t in tracks.values()
+                   if t['visible'] and t['path'] and t.get('cloud_status') not in APPLE_MUSIC_STATUS
+                   and t.get('kind') not in BUNDLE_KINDS and t.get('kind') != 'HLS media'
+                   and not t['path'].rstrip('/').endswith('.movpkg') and not exists(t['path'])),
+                  key=lambda t: t['path'])
+
 HEADER = ('path', 'size', 'modified', 'pid', 'location_type', 'cloud', 'drm', 'media_kind', 'kind',
           'artist', 'album', 'title', 'cloud_status', 'duration', 'visible')
 
@@ -209,13 +222,18 @@ def watch(new_pids):
 if __name__ == '__main__':
     a = sys.argv[1:]
     if a and a[0] == 'watch': watch(a[1:]); sys.exit(0)
-    if not a or a[0] not in ('tracks', 'summary', 'playlists'): sys.exit(__doc__)
+    if not a or a[0] not in ('tracks', 'summary', 'playlists', 'missing'): sys.exit(__doc__)
     b, mtime = decode()
     tracks, pls = parse(b)
     if a[0] == 'summary':
         vis = sum(t['visible'] for t in tracks.values())
         print(f"Library.musicdb saved {datetime.datetime.fromtimestamp(mtime):%Y-%m-%d %H:%M}: "
               f"{len(tracks)} track records, {vis} in the library, {len(tracks) - vis} ghosts, {len(pls)} playlists")
+    elif a[0] == 'missing':
+        gone = missing_files(tracks)
+        for t in gone:
+            print(f"{t.get('artist', '')} — {t.get('title', '')} [{t.get('album', '')}]\n    {t['path']}")
+        print(f'{len(gone)} track(s) whose file is missing')
     elif a[0] == 'playlists':
         for name, items in pls: print(f'{len(items):6}  {name}')
     else:

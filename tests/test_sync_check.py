@@ -339,6 +339,74 @@ class ResultLine(unittest.TestCase):
         self.assertEqual(S.result_line({'ok': 10}, ['Music export failed']), 'Result: Music export failed. all in sync (ok 10)')
 
 
+class NotInICloud(unittest.TestCase):
+    """Your files that iCloud doesn't carry to your other Macs: every track of yours with a file
+    whose iCloud status isn't purchased, matched or uploaded. Paths are relative to the library."""
+
+    ROOT = '/lib'
+
+    def track(self, path, status, kind='MPEG-4 video file', cloud='0'):
+        return {'path': path, 'cloud_status': str(status), 'kind': kind, 'cloud': cloud}
+
+    def test_ineligible_unknown_removed_duplicate_and_error_are_listed(self):
+        rows = [self.track(f'/lib/A/{n}.m4v', st) for n, st in (('ineligible', 4), ('unknown', 0), ('removed', 5), ('error', 6), ('duplicate', 7))]
+        self.assertEqual(S.not_in_icloud(rows, self.ROOT), ['A/duplicate.m4v', 'A/error.m4v', 'A/ineligible.m4v', 'A/removed.m4v', 'A/unknown.m4v'])
+
+    def test_your_own_music_video_is_listed(self):
+        # The snapshot's 'cloud' column goes by kind and doesn't count videos as yours.
+        rows = [self.track('/lib/A/Video.m4v', 4, 'MPEG-4 video file', cloud='1'), self.track('/lib/A/Old.mov', 0, 'QuickTime movie file', cloud='1')]
+        self.assertEqual(S.not_in_icloud(rows, self.ROOT), ['A/Old.mov', 'A/Video.m4v'])
+
+    def test_apple_music_no_longer_available_is_not_listed(self):
+        self.assertEqual(S.not_in_icloud([self.track('/lib/Apple Music/y.m4p', 9, 'AAC audio file', cloud='1')], self.ROOT), [])
+
+    def test_what_icloud_carries_is_not_listed(self):
+        rows = [self.track(f'/lib/A/{st}.m4a', st, 'AAC audio file') for st in (1, 2, 3)]
+        self.assertEqual(S.not_in_icloud(rows, self.ROOT), [])
+
+    def test_apple_music_is_not_listed(self):
+        rows = [self.track('/lib/Apple Music/x.m4p', 8, 'Apple Music AAC audio file', cloud='1')]
+        self.assertEqual(S.not_in_icloud(rows, self.ROOT), [])
+
+    def test_a_track_with_no_file_is_not_listed(self):
+        self.assertEqual(S.not_in_icloud([self.track('', 4)], self.ROOT), [])
+
+    def test_a_file_outside_the_library_is_not_listed(self):
+        self.assertEqual(S.not_in_icloud([self.track('/elsewhere/x.m4v', 4)], self.ROOT), [])
+
+    def test_itunes_lp_and_extras_bundles_are_not_listed(self):
+        rows = [self.track('/lib/A/LP.itlp/', 0, 'iTunes LP'), self.track('/lib/A/Booklet.pdf', 0, 'PDF document')]
+        self.assertEqual(S.not_in_icloud(rows, self.ROOT), [])
+
+    def test_a_file_two_tracks_share_is_listed_once(self):
+        rows = [self.track('/lib/A/x.m4v', 4), self.track('/lib/A/x.m4v', 0)]
+        self.assertEqual(S.not_in_icloud(rows, self.ROOT), ['A/x.m4v'])
+
+    def test_the_list_is_sorted(self):
+        rows = [self.track('/lib/B/b.m4v', 4), self.track('/lib/A/a.m4v', 4)]
+        self.assertEqual(S.not_in_icloud(rows, self.ROOT), ['A/a.m4v', 'B/b.m4v'])
+
+
+class RsyncCommand(unittest.TestCase):
+    """The command to run on another Mac, from the top folder of its media library."""
+
+    def cmd(self):
+        return S.rsync_command('bigsyd', '/Users/me/Music/iTunes/iTunes Media', '/Users/me',
+                               '/Users/me/Library/Mobile Documents/com~apple~CloudDocs/Recovered Music/Not in iCloud.txt')
+
+    def test_copies_into_the_current_folder(self):
+        self.assertTrue(self.cmd().endswith(' ./'))
+
+    def test_the_remote_library_is_relative_to_home_with_its_spaces_escaped(self):
+        self.assertIn('"bigsyd:Music/iTunes/iTunes\\ Media/"', self.cmd())
+
+    def test_the_list_is_read_from_icloud_drive_on_that_mac(self):
+        self.assertIn('--files-from="$HOME/Library/Mobile Documents/com~apple~CloudDocs/Recovered Music/Not in iCloud.txt"', self.cmd())
+
+    def test_it_uses_the_system_rsync_and_shows_progress(self):
+        self.assertTrue(self.cmd().startswith('/usr/bin/rsync --progress -av '))
+
+
 class DatabaseSnapshot(unittest.TestCase):
 
     def test_the_snapshot_carries_each_files_length(self):

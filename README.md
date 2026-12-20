@@ -51,10 +51,12 @@ The `audio_hash` tests make short audio files, so they need `ffmpeg` and `ffprob
 | `audio_hash.py sql "<query>"` | Ad-hoc SQL against the catalog (`files` table, `dupes` view) |
 | `sync_check.py library-check --export [--notify]` | The whole check: lite hash, export Music's XML, snapshot disk + db, 3-way merge, summary and notification |
 | `sync_check.py library-check --xml Library.xml` | The same check with an XML you exported yourself |
+| `sync_check.py not-in-icloud [HOST]` | Lists your files that iCloud doesn't carry to your other Macs (own music videos, ineligible or unmatched files) in `<reports>/Not in iCloud.txt`, relative to the media folder, and prints the `rsync` command that copies them from this one; run it on the other Mac in the top folder of its media library. `HOST` is this Mac's name as the other Mac reaches it, such as its Tailscale name |
 | `dup_report.py` | Report of identical audio within the library; known, intended sets can be listed by MD5 in `~/.config/music-library-tools/dup-ignore.txt` |
 | `prune_empty_dirs.py [ROOT] [--dry-run]` | Remove folders that are empty or contain only `.DS_Store` |
 | `export_library.js` | Drives File > Library > Export Library… through Accessibility actions (no keystrokes) |
 | `musicdb.py tracks\|summary\|playlists` | Reads Music's `Library.musicdb` directly (reverse-engineered; Music can be closed). Tracks not in the master library playlist are reported as ghost records |
+| `musicdb.py missing` | Lists the tracks whose file isn't on this Mac: what Music marks missing, found without playing anything. Leaves out Apple Music, cleared Apple Music caches and iTunes LP bundles. Needs only `musicdb.py`, so it runs on any of your Macs |
 | `musicdb.py watch [PID ...]` | Tracks whether given persistent IDs stay in the library; logs to `<data>/snapshots/watch.log` and notifies on change (run hourly by a launchd agent) |
 | `music_dump.swift` | Dumps the library through Apple's iTunesLibrary framework. Fast, but it reads a shared media library (TV and Books too) that can be stale, so the check uses the XML instead |
 
@@ -134,6 +136,34 @@ The last rule keeps out purchased booklets and iTunes LPs, entries with no kind,
 streams. The field and value names are as they appear in Music's own text, but the editor's menus
 may word them slightly differently. To check the playlist, compare its count with the check's
 `cloud-only` count.
+
+## Copying files iCloud doesn't carry to your other Macs
+
+iCloud doesn't carry some of your files to your other Macs: music videos you added yourself, and
+files it wouldn't upload or never matched. Music on those Macs marks them missing. To copy them
+from big-syd:
+
+1. On big-syd, refresh the list in iCloud Drive:
+
+   ```bash
+   ./sync_check.py not-in-icloud big-syd
+   ```
+
+2. On the other Mac, in the top folder of its media library (the one that holds `Music`), copy them
+   over Tailscale:
+
+   ```bash
+   /usr/bin/rsync --progress -av --files-from="$HOME/Library/Mobile Documents/com~apple~CloudDocs/Recovered Music/Not in iCloud.txt" "big-syd:Music/iTunes/iTunes\ Media/" ./
+   ```
+
+   The backslash in `iTunes\ Media` is needed: rsync's remote side splits the path on spaces. Add
+   `-n` after `-av` to see what would be copied without copying anything.
+
+3. On the other Mac, list anything Music still has no file for:
+
+   ```bash
+   ./musicdb.py missing
+   ```
 
 ## Backups
 
