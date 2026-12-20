@@ -34,6 +34,14 @@ Paths come from `mlt_config.py`: environment variables, or `~/.config/music-libr
 `library` is Music's media folder. `data` holds the database and snapshots. `reports` receives
 the dated reports. Run `./sync_check.py paths` to see what's in effect.
 
+## Tests
+
+```bash
+python3 -m unittest discover tests
+```
+
+The `audio_hash` tests make short audio files, so they need `ffmpeg` and `ffprobe`.
+
 ## Everyday tools
 
 | Script | What it does |
@@ -64,6 +72,24 @@ A full rebuild of the database is: move it to the Trash, then run `lite` again.
 | | ✓ | | `stale-row` |
 | | | ✓ | `missing`, or `cache-gone` for an Apple Music download whose cache file was deleted |
 
+Some things are never reported, because they affect nothing and nothing can be done about them:
+an Apple Music download whose cache file was cleared (`cache-gone`), an iTunes LP or Extras bundle
+that is gone (`extra-gone`), and internet radio stations, which never have a file.
+
+A file that more than one Music track points to is also reported, once per track, as
+`shared-file`: at most one of those tracks plays its own audio.
+
+A track that would be `ok` but whose length in Music differs from its file's length by more than
+2 seconds is `wrong-length`. Music's length is read from its database; the file's is measured
+with `ffprobe` when the file is hashed, and stored in the hash database. Either the file isn't the
+track's audio, or Music has the wrong length for it.
+
+An Apple Music track (iCloud status "subscription" or "no longer available") with the same artist
+and title as one of your tracks with a file, ignoring case, punctuation and accents, and a length
+within 3 seconds of it, is `apple-music-duplicate`: the same recording, so the Apple Music copy can
+go. Titles that differ, such as "(Live)" or "(Single Version)", and lengths further apart are
+usually a different take, edit or master, and aren't reported.
+
 Paths are compared case-insensitively after Unicode NFC normalization. APFS is case-insensitive,
 and Music keeps whatever case a path had when the track was added.
 
@@ -71,9 +97,15 @@ and Music keeps whatever case a path had when the track was added.
 
 `check_app/build_check_app.sh` builds `~/Applications/Music Library Check.app` and a launchd
 agent that opens it at 3:00 AM. The app opens Music in the background if needed (then waits 15
-minutes so it can sync and save its database), runs `library-check --notify`, which compares the library with the previous night. If a file or track of yours
-is gone, or the check fails, a window stays on screen until you dismiss it (a notification could be
-silenced by Focus); otherwise it is silent. To get alerts by email too, set
+minutes so it can sync and save its database), runs `library-check --notify`, which compares the library with the previous night. Whenever anything of yours is
+wrong (a track `missing`, `cloud-only`, `removed-by-music`, sharing its file with another track (`shared-file`) or a different length
+from its file (`wrong-length`), or an Apple Music copy of a recording you own (`apple-music-duplicate`), or a file gone along with its track) or the check fails,
+a window stays on screen until you dismiss it (a notification could be silenced by Focus). It lists every
+current problem, every night until it is fixed; what is new since the previous night comes first, marked NEW.
+The window names the first 8 and counts the rest; the email names every one. Its Show Details opens the day's Sync Check report. When everything is in sync it is silent. Apple Music
+items (Music's iCloud status "subscription" or "no longer available") are never counted as yours.
+A track whose iCloud status is purchased, matched or uploaded always is, whatever its kind, unless
+it is a booklet or iTunes LP. To get alerts by email too, set
 `alert_email` to your Gmail address in config.json and store an app password (see `email_alert` in `sync_check.py`).
 Each loss gets a folder in
 `<data>/breakages/` with the manifest before, the manifest after, and the list of losses. Output is appended to
@@ -84,6 +116,24 @@ macOS asks for on the first manual run (`open -a "Music Library Check"`). The ap
 scripts from this repository, so only changes to `check_app_main.js` need a rebuild, and a
 rebuild means granting that access again. (`export_library.js` and `--export` remain for manual
 use; the nightly run no longer exports.)
+
+### A smart playlist for `cloud-only` tracks
+
+To see in Music the tracks the check reports as `cloud-only` (yours, but only in iCloud), make a
+smart playlist (File > New > Smart Playlist) that matches **all** of these rules, with Live
+updating on:
+
+| Field | Operator | Value |
+|---|---|---|
+| Location | is not | This Computer |
+| Cloud Status | is not | Apple Music |
+| Cloud Status | is not | No Longer Available |
+| Kind | contains | audio file |
+
+The last rule keeps out purchased booklets and iTunes LPs, entries with no kind, and internet radio
+streams. The field and value names are as they appear in Music's own text, but the editor's menus
+may word them slightly differently. To check the playlist, compare its count with the check's
+`cloud-only` count.
 
 ## Backups
 

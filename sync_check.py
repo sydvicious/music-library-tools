@@ -27,7 +27,13 @@ files together (heapq.merge), so each path is seen once with a presence mask:
    -    B   M     missing         (Music and database both expect it; file is gone)
    -    B   -     stale-row       (database row for a file that is gone)
    -    -   M     missing         (Music points to a file that doesn't exist)
-  A missing 'HLS media' item (an Apple Music download whose cache file is gone) is 'cache-gone'.
+  A missing 'HLS media' item (an Apple Music download whose cache file is gone) is 'cache-gone'; it,
+  'extra-gone' (below) and internet radio stations are not reported anywhere, since they affect nothing.
+  Every track whose file another track also points to is reported as 'shared-file' as well: at most
+  one of them plays its own audio. A track that would be 'ok' but whose length in Music differs from
+  its file's measured length by more than 2 seconds is 'wrong-length': the file isn't its audio.
+  An Apple Music track with the same artist and title as one of your tracks with a file (ignoring
+  case, punctuation and accents), and a length within 3 seconds, is 'apple-music-duplicate'.
   Music paths outside <folder> are classed 'outside'; Music items with no file at all are
   'no-file'. Remote items: Apple Music catalog tracks stream and are only counted; any other remote
   item is reported: 'cloud-only' (your own upload or purchase whose local file is gone) or
@@ -37,11 +43,13 @@ files together (heapq.merge), so each path is seen once with a presence mask:
 Writes "<date> Sync Check.tsv" (every non-ok path) to the reports folder and prints a summary.
 Paths (library, data, reports) come from mlt_config.py.
 """
-import os, sys, sqlite3, heapq, datetime, unicodedata, csv, subprocess, json
+import os, re, sys, sqlite3, heapq, datetime, unicodedata, csv, subprocess, json
 import mlt_config as C
 from collections import Counter
 
 EXTRA_KINDS = {'PDF document', 'iTunes LP', 'iTunes Extras'}   # non-audio library items
+# Classes that affect nothing and that nothing can be done about; they aren't reported anywhere.
+NOT_REPORTED = ('cache-gone', 'extra-gone')
 EXT = {'.m4a', '.mp3', '.m4p', '.m4v', '.mp4', '.wav', '.aif', '.aiff', '.aac', '.mov', '.caf', '.flac', '.m4b'}
 DB = C.DB
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -77,9 +85,9 @@ def snapshot_disk(folder, out=None):
 
 def snapshot_db(source, out=None):
     db = sqlite3.connect(DB)
-    rows = [(nfc(p), s, int(m or 0), h or '', (e or '').replace('\t', ' '))
-            for p, s, m, h, e in db.execute('select path, size, mtime, audio_md5, error from files where source=?', (source,))]
-    return write_sorted(rows, ('path', 'size', 'mtime', 'audio_md5', 'error'), out or os.path.join(SNAPS, f'db-{source}-{stamp()}.tsv'))
+    rows = [(nfc(p), s, int(m or 0), h or '', (e or '').replace('\t', ' '), f'{n:.3f}' if n is not None else '')
+            for p, s, m, h, e, n in db.execute('select path, size, mtime, audio_md5, error, duration from files where source=?', (source,))]
+    return write_sorted(rows, ('path', 'size', 'mtime', 'audio_md5', 'error', 'duration'), out or os.path.join(SNAPS, f'db-{source}-{stamp()}.tsv'))
 
 def snapshot_music_xml(xml, out=None):
     """Music's File > Library > Export Library... XML -> the same TSV columns music-dump writes."""
@@ -136,12 +144,20 @@ def read_tsv(path, tag):
     for k, d in sorted(((k, d) for k, d in keyed if k is not None), key=lambda x: x[0]):
         yield (k, tag, d)
 
+def report_path():
+    """Today's merge report: every non-ok path."""
+    return os.path.join(REPORTS, f'{datetime.date.today().isoformat()} Sync Check.tsv')
+
 def merge(folder, disk_tsv, db_tsv, music_tsv=None):
     folder = os.path.abspath(os.path.expanduser(folder)); prefix = folder + '/'
     streams = [read_tsv(disk_tsv, 'disk'), read_tsv(db_tsv, 'db')]
     nofile = Counter(); nofile_rows = []
+    yours, apple = [], []   # for apple_music_duplicates: your tracks with a file, and everything not yours
     def music_iter():
         for k, t, d in read_tsv(music_tsv, 'music'):
+            if d.get('cloud_status') in APPLE_MUSIC_STATUS: apple.append(d)
+            elif d.get('cloud') == '0' and d.get('path'): yours.append(d)
+            if d.get('kind') == 'Internet audio stream': continue   # a radio station: never has a file
             if k is None:
                 if d.get('location_type') == 'remote':
                     # Apple Music catalog items stream; anything else (your own uploads,
@@ -163,6 +179,10 @@ def merge(folder, disk_tsv, db_tsv, music_tsv=None):
         if key is None: return
         d, b, m = g.get('disk'), g.get('db'), g.get('music')
         path = (d or b or m)['path']
+        # More than one track pointing at one file: at most one of them plays its own audio.
+        for s in g.get('shared', []):
+            counts['shared-file'] += 1
+            report.append(('shared-file', path, 'M', s.get('pid', ''), f"{describe(s)} (1 file, {len(g['shared'])} tracks)"))
         if m and not pkey(path).startswith(pkey(prefix)):
             cls = 'outside' if d or os.path.exists(path) else 'missing'
             counts[cls] += 1; report.append((cls, path, 'music', m.get('pid', ''), describe(m))); return
@@ -174,7 +194,7 @@ def merge(folder, disk_tsv, db_tsv, music_tsv=None):
             elif m.get('kind') == 'PDF document': cls = 'missing'
             else: cls = 'extra-gone'
         elif music_tsv:
-            if d and b and m:   cls = 'ok' if same(d, b) else 'changed'
+            if d and b and m:   cls = ('wrong-length' if wrong_length(m, b) else 'ok') if same(d, b) else 'changed'
             elif d and pkey(path) in GHOSTS: cls = 'removed-by-music'   # file here, Music's record deleted
             elif d and b:       cls = 'orphan'
             elif d and m:       cls = 'unhashed'
@@ -187,6 +207,7 @@ def merge(folder, disk_tsv, db_tsv, music_tsv=None):
             if d and b:         cls = 'ok' if same(d, b) else 'changed'
             elif d:             cls = 'unhashed'
             else:               cls = 'stale-row'
+        if cls in NOT_REPORTED: return
         counts[cls] += 1
         if cls != 'ok':
             detail = ''
@@ -195,25 +216,34 @@ def merge(folder, disk_tsv, db_tsv, music_tsv=None):
             if cls == 'removed-by-music':
                 g = GHOSTS[pkey(path)]; m = None
                 report.append((cls, path, 'DB' if b else 'D', g.get('pid', ''), 'deleted record: ' + describe(g))); return
+            if cls == 'wrong-length':
+                detail = f"Music {mmss(m['duration'])}, file {mmss(b['duration'])}: " + describe(m)
             report.append((cls, path, ''.join(x for x, v in (('D', d), ('B', b), ('M', m)) if v),
-                           m.get('pid', '') if m else '', describe(m) if m else detail))
+                           m.get('pid', '') if m else '', detail if cls == 'wrong-length' else describe(m) if m else detail))
     for key, tag, row in heapq.merge(*streams, key=lambda x: x[0]):
         if key != cur_key:
             flush(cur_key, group); cur_key, group = key, {}
-        group[tag] = row
+        if tag == 'music' and 'music' in group:
+            group.setdefault('shared', [group['music']]).append(row)
+        else:
+            group[tag] = row
     flush(cur_key, group)
+    for am, own in apple_music_duplicates(apple, yours):
+        counts['apple-music-duplicate'] += 1
+        report.append(('apple-music-duplicate', am.get('path', ''), 'M', am.get('pid', ''),
+                       f"{describe(am)} — the same recording as yours: {own['path']}"))
     for kind, d in nofile_rows:
         counts[kind] += 1; report.append((kind, '', 'M', d.get('pid', ''), describe(d)))
 
     LAST_REPORT[:] = report
-    out = os.path.join(REPORTS, f'{datetime.date.today().isoformat()} Sync Check.tsv')
+    out = report_path()
     with open(out, 'w', encoding='utf-8') as f:
         f.write('class\tpath\tpresent\tpid\tdetail\n')
         for r in report: f.write('\t'.join(r) + '\n')
     inputs = f'disk={os.path.basename(disk_tsv)} db={os.path.basename(db_tsv)}' + \
              (f' music={os.path.basename(music_tsv)}' if music_tsv else ' (no music snapshot)')
     print(inputs)
-    order = ['ok', 'removed-by-music', 'changed', 'unhashed', 'orphan', 'orphan-unhashed', 'missing', 'cloud-only', 'apple-music-gone', 'cache-gone', 'stale-row', 'outside', 'no-file', 'extra-gone']
+    order = ['ok', 'removed-by-music', 'changed', 'unhashed', 'orphan', 'orphan-unhashed', 'missing', 'shared-file', 'wrong-length', 'apple-music-duplicate', 'cloud-only', 'apple-music-gone', 'cache-gone', 'stale-row', 'outside', 'no-file', 'extra-gone']
     print('  ' + '  '.join(f'{k} {counts[k]}' for k in order if counts[k]))
     if nofile['remote']: print(f'  (plus {nofile["remote"]} Apple Music catalog items, which stream)')
     print(f'Report: {out}')
@@ -264,8 +294,9 @@ def email_alert(title, msg):
     except Exception as e:
         print(f'email: not sent ({type(e).__name__})', flush=True)
 
-def alert(title, msg, reveal=None):
-    """A window that stays up until it is dismissed, so Focus can't hide it. Doesn't wait for the click."""
+def alert(title, msg, reveal=None, email_msg=None):
+    """A window that stays up until it is dismissed, so Focus can't hide it. Doesn't wait for the click.
+    The email gets `email_msg` (the full text) when the window's `msg` is a shortened one."""
     q = lambda x: json.dumps(x, ensure_ascii=False)
     script = f'display alert {q(title)} message {q(msg)} as critical'
     if reveal:
@@ -273,13 +304,13 @@ def alert(title, msg, reveal=None):
                   f'if button returned of r is "Show Details" then do shell script "/usr/bin/open -t " & quoted form of {q(reveal)}')
     subprocess.Popen(['/usr/bin/osascript', '-e', script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
-    email_alert(title, msg + (f'\n\nDetails: {reveal}' if reveal else ''))
+    email_alert(title, (email_msg or msg) + (f'\n\nDetails: {reveal}' if reveal else ''))
 
 # The nightly run compares the library with the previous nightly run. This catches what the three-way
 # merge can't: a file deleted along with its track disappears from disk, database and Music alike.
 STATE = os.path.join(SNAPS, 'last-state.json')
 BREAKAGES = os.path.join(C.DATA, 'breakages')     # <date-time>/before.tsv, after.tsv, losses.tsv per loss; never cleaned up
-ALERT_CLASSES = ('missing', 'removed-by-music', 'cloud-only')
+ALERT_CLASSES = ('missing', 'removed-by-music', 'cloud-only', 'shared-file', 'wrong-length', 'apple-music-duplicate')
 
 def make_state(db_tsv, music_tsv, report):
     rd = lambda p: csv.DictReader(open(p, encoding='utf-8', newline=''), delimiter='\t', quoting=csv.QUOTE_NONE)
@@ -318,12 +349,37 @@ def write_state_manifest(state, out):
         f.write(f"# library at {state['when']}\npath\taudio_md5\tpid\ttrack\n")
         for r in sorted(rows, key=lambda r: pkey(r[0])): f.write('\t'.join(r) + '\n')
 
+NEW_PROBLEM = 'new problem: '
+
+def nightly_alert(problems, losses, since=None, limit=8):
+    """(title, message) listing every current problem, or None if there is nothing wrong.
+    `problems` is a state's 'problems' list; `losses` is what find_losses found since the previous night
+    (`since`). What is new comes first, marked NEW, so a problem is raised every night until it is fixed.
+    The message names `limit` of them and counts the rest; limit=None names them all (for the email)."""
+    fresh = {(w[len(NEW_PROBLEM):], p, d) for w, p, d in losses if w.startswith(NEW_PROBLEM)}
+    gone = [l for l in losses if not l[0].startswith(NEW_PROBLEM)]   # gone along with their tracks: in no problem row
+    if not problems and not gone: return None
+    is_new = lambda p: (p[0], p[1], p[3]) in fresh
+    new_items = list(dict.fromkeys([f'NEW {w}: {os.path.basename(p) or d}' for w, p, d in gone] +
+                                   ['NEW ' + (p[3] or p[1]) for p in problems if is_new(p)]))
+    items = new_items + [p[3] or p[1] for p in problems if not is_new(p)]
+    kinds = Counter(p[0] for p in problems); kinds.update(w for w, _, _ in gone)
+    head = ', '.join(f'{k} {n}' for k, n in kinds.items())
+    if new_items and since: head = f'New since {since}: {len(new_items)}. ' + head
+    shown = items if limit is None else items[:limit]
+    more = f'\n…and {len(items) - len(shown)} more' if len(shown) < len(items) else ''
+    title = (f'Music library: {len(new_items)} new problem(s), {len(items)} in all' if new_items
+             else f'Music library: {len(items)} track(s) still need fixing')
+    return title, f'{head}\n\n' + '\n'.join(shown) + more
+
 def report_losses(new):
-    """Compare with the previous nightly run, log and show any losses, then make this run the baseline."""
+    """Compare with the previous nightly run and record any losses in a breakages folder, then make this
+    run the baseline. Returns (losses, the losses file or None, when the previous run was or None)."""
     try:
         with open(STATE, encoding='utf-8') as f: old = json.load(f)
     except FileNotFoundError: old = None
     losses = find_losses(old, new) if old else []
+    details = None
     if losses:
         folder = os.path.join(BREAKAGES, f'{datetime.datetime.now():%Y-%m-%d-%H%M%S}'); os.makedirs(folder)
         write_state_manifest(old, os.path.join(folder, 'before.tsv'))
@@ -331,13 +387,9 @@ def report_losses(new):
         details = os.path.join(folder, 'losses.tsv')
         with open(details, 'w', encoding='utf-8') as f:
             f.write(f"# between {old['when']} and {new['when']}\nwhat\tpath\tdetail\n" + ''.join('\t'.join(l) + '\n' for l in losses))
-        items = list(dict.fromkeys(os.path.basename(p) or d for _, p, d in losses))
-        more = f'\n…and {len(items) - 8} more' if len(items) > 8 else ''
-        kinds = ', '.join(f'{k}: {n}' for k, n in Counter(l[0] for l in losses).items())
-        alert(f'Music library: {len(items)} item(s) disappeared', f"Since {old['when']}. {kinds}\n\n" + '\n'.join(items[:8]) + more, details)
     with open(STATE + '.tmp', 'w', encoding='utf-8') as f: json.dump(new, f, ensure_ascii=False)
     os.replace(STATE + '.tmp', STATE)
-    return losses
+    return losses, details, old['when'] if old else None
 
 def library_check(xml=None, export=False, do_notify=False, use_musicdb=False):
     """One command: hash new/changed files, get Music's view, snapshot disk + db, merge.
@@ -397,17 +449,31 @@ def library_check(xml=None, export=False, do_notify=False, use_musicdb=False):
         counts = merge(LIBRARY, snapshot_disk(LIBRARY), snapshot_db('library'), snapshot_music_xml(xml))
         if xml_age > 60: notes.append(f'Music export failed; used the library XML from {xml_age/60:.0f} h ago')
     if do_notify and use_musicdb and mtsv:
-        losses = report_losses(make_state(dbtsv, mtsv, LAST_REPORT))
+        state = make_state(dbtsv, mtsv, LAST_REPORT)
+        losses, details, since = report_losses(state)
         say(f'Compared with the previous night: {len(losses)} loss(es)')
-    problems = {k: v for k, v in counts.items() if k not in ('ok', 'cache-gone', 'no-file', 'extra-gone')}
-    summary = ', '.join(f'{k} {v}' for k, v in sorted(problems.items())) or 'all in sync'
-    if notes: summary = '; '.join(notes) + '. ' + summary
-    say(f'Result: {summary} (ok {counts["ok"]}, Apple Music cache gone {counts["cache-gone"]})')
+        # One window a night with every problem in it, new or not.
+        shown = nightly_alert(state['problems'], losses, since)
+        if shown:
+            title, msg = shown
+            full = nightly_alert(state['problems'], losses, since, limit=None)[1]   # the email lists them all
+            if details:
+                msg += f'\n\nWhat changed overnight: {details}'; full += f'\n\nWhat changed overnight: {details}'
+            alert(title, msg, report_path(), email_msg=full)
+            say(f'Alert shown: {title}')
+    problems = {k: v for k, v in counts.items() if k not in ('ok', 'no-file', *NOT_REPORTED) and v}
+    say(result_line(counts, notes))
     removed = cleanup()
     if removed: say(f'cleanup: removed {removed} snapshot/report files older than {KEEP_DAYS} days')
     with open(os.path.join(SNAPS, 'library-check.log'), 'a') as f:
         f.write(f'--- {t0:%Y-%m-%d %H:%M:%S}\n' + '\n'.join(log) + '\n')
     return problems
+
+def result_line(counts, notes):
+    problems = {k: v for k, v in counts.items() if k not in ('ok', 'no-file', *NOT_REPORTED) and v}
+    summary = ', '.join(f'{k} {v}' for k, v in sorted(problems.items())) or 'all in sync'
+    if notes: summary = '; '.join(notes) + '. ' + summary
+    return f'Result: {summary} (ok {counts.get("ok", 0)})'
 
 KEEP_DAYS = 14
 def cleanup(days=KEEP_DAYS):
@@ -423,6 +489,42 @@ def cleanup(days=KEEP_DAYS):
                 if os.path.getmtime(f) < cutoff: os.remove(f); n += 1
             except OSError: pass
     return n
+
+LENGTH_SLACK = 2.0   # seconds; Music and ffprobe measure the same file a few tens of ms apart
+
+def wrong_length(m, b):
+    """True when Music's length for the track and the file's measured length are both known and
+    more than LENGTH_SLACK apart: the file isn't the track's audio, or isn't all of it."""
+    try: return abs(float(m['duration']) - float(b['duration'])) > LENGTH_SLACK
+    except (KeyError, TypeError, ValueError): return False
+
+APPLE_MUSIC_STATUS = ('8', '9')   # musicdb.APPLE_MUSIC_STATUS, as the snapshot writes them
+DUPLICATE_SLACK = 3.0   # seconds; further apart is usually another take, edit or master
+
+def song_key(m):
+    """Artist and title with case, accents and punctuation ignored."""
+    norm = lambda v: re.sub(r'[^a-z0-9]+', ' ', unicodedata.normalize('NFKD', v or '').encode('ascii', 'ignore')
+                            .decode().casefold().replace('&', 'and')).strip()
+    return norm(m.get('artist')), norm(m.get('title'))
+
+def apple_music_duplicates(apple, yours):
+    """[(apple music row, your row)]: each Apple Music track that is the same recording as one of
+    your tracks with a file (same song_key, lengths known and within DUPLICATE_SLACK)."""
+    def length(m):
+        try: return float(m.get('duration') or '')
+        except ValueError: return None
+    by_song = {}
+    for m in yours:
+        if length(m) is not None: by_song.setdefault(song_key(m), []).append(m)
+    out = []
+    for a in apple:
+        if length(a) is None: continue
+        near = [m for m in by_song.get(song_key(a), []) if abs(length(m) - length(a)) <= DUPLICATE_SLACK]
+        if near: out.append((a, min(near, key=lambda m: abs(length(m) - length(a)))))
+    return out
+
+def mmss(seconds):
+    t = round(float(seconds)); return f'{t // 60}:{t % 60:02d}'
 
 def same(d, b):
     return d['size'] == b['size'] and abs(int(d['mtime']) - int(b['mtime'])) <= 1

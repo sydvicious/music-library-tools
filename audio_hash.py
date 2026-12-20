@@ -25,7 +25,8 @@ The hash is ffmpeg's MD5 of the audio packets copied without re-encoding
 while a different encoding (mp3 vs m4a, or a re-rip) does.
 
 lite:  walks the folder; hashes files that are new or whose size or mtime changed;
-       drops rows for files that are gone. Prints counts only.
+       drops rows for files that are gone; measures any file whose length isn't recorded yet.
+       Prints counts only.
 audit: the same walk, plus: retries files that failed to hash before, recognises moved or
        renamed files (gone path + new path with the same audio), finds rows recorded under
        this source but outside the folder, and optionally re-hashes unchanged files.
@@ -43,7 +44,8 @@ validate-library: asks Music.app for every file track's location (one Apple even
 Reports are written to the configured reports folder (mlt_config.py).
 
 Database tables:
-  files(path PK, source, root, rel, ext, size, mtime, audio_md5, error, hashed_at)
+  files(path PK, source, root, rel, ext, size, mtime, audio_md5, error, hashed_at, duration)
+        duration: the file's length in seconds (ffprobe), measured when it is hashed
   music_tracks(pid PK, location, name, artist, album, kind, snapshot_at)
 """
 import os, sys, sqlite3, subprocess, datetime, random, tempfile, unicodedata
@@ -53,6 +55,7 @@ import mlt_config as C
 
 EXT = {'.m4a', '.mp3', '.m4p', '.m4v', '.mp4', '.wav', '.aif', '.aiff', '.aac', '.mov', '.caf', '.flac', '.m4b'}
 FFMPEG = next((p for p in ('/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg') if os.path.exists(p)), 'ffmpeg')
+FFPROBE = next((p for p in ('/opt/homebrew/bin/ffprobe', '/usr/local/bin/ffprobe') if os.path.exists(p)), 'ffprobe')
 REPORTS = C.REPORTS
 TODAY = datetime.date.today().isoformat()
 SMALL = 300_000
@@ -71,7 +74,7 @@ def connect():
     db.executescript('''
       create table if not exists files(
         path text primary key, source text not null, root text, rel text, ext text,
-        size integer, mtime real, audio_md5 text, error text, hashed_at text);
+        size integer, mtime real, audio_md5 text, error text, hashed_at text, duration real);
       create index if not exists files_md5 on files(audio_md5);
       create index if not exists files_source on files(source);
       create index if not exists files_md5_source on files(audio_md5, source);
@@ -84,6 +87,8 @@ def connect():
         snapshot_at text);
       create index if not exists music_tracks_loc on music_tracks(location);
     ''')
+    if 'duration' not in [r[1] for r in db.execute('pragma table_info(files)')]:
+        db.execute('alter table files add column duration real'); db.commit()   # databases made before lengths
     return db
 
 def audio_md5(path):
@@ -95,6 +100,18 @@ def audio_md5(path):
         return None, (r.stderr.strip().splitlines() or ['ffmpeg failed'])[-1][:300]
     except Exception as e:
         return None, str(e)[:300]
+
+def file_length(path):
+    """The file's length in seconds, as ffprobe reads it from the container; None if it can't."""
+    try:
+        r = subprocess.run([FFPROBE, '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', path],
+                           capture_output=True, text=True, timeout=120)
+        return float(r.stdout.strip()) if r.returncode == 0 else None
+    except Exception:
+        return None
+
+def hash_one(path):
+    return (*audio_md5(path), file_length(path))
 
 def walk(folder):
     """{path: (ext, size, mtime)} for every media file under folder (skipping dot files/dirs)."""
@@ -116,17 +133,29 @@ def hash_all(db, source, folder, todo, label='hashed'):
     results, done, errs = {}, 0, 0
     now = datetime.datetime.now().isoformat(timespec='seconds')
     with ThreadPoolExecutor(JOBS) as ex:
-        futs = {ex.submit(audio_md5, t[0]): t for t in todo}
+        futs = {ex.submit(hash_one, t[0]): t for t in todo}
         for fut in as_completed(futs):
-            p, ext, size, mtime = futs[fut]; md5, err = fut.result()
+            p, ext, size, mtime = futs[fut]; md5, err, length = fut.result()
             results[p] = (md5, err)
-            db.execute('insert or replace into files values (?,?,?,?,?,?,?,?,?,?)',
-                       (p, source, folder, os.path.relpath(p, folder), ext, size, mtime, md5, err, now))
+            db.execute('insert or replace into files values (?,?,?,?,?,?,?,?,?,?,?)',
+                       (p, source, folder, os.path.relpath(p, folder), ext, size, mtime, md5, err, now, length))
             done += 1; errs += err is not None
             if done % 500 == 0:
                 db.commit(); print(f'  {done}/{len(todo)} {label} ({errs} errors)', flush=True)
     db.commit()
     return results
+
+def fill_lengths(db, source, folder):
+    """Measure every file under folder whose length isn't recorded (rows hashed before lengths were)."""
+    todo = [p for (p,) in db.execute('select path from files where source=? and duration is null', (source,))
+            if p.startswith(folder + '/') and os.path.exists(p)]
+    if not todo: return 0
+    print(f'Measuring {len(todo)} file lengths ...', flush=True)
+    with ThreadPoolExecutor(JOBS) as ex:
+        for p, length in zip(todo, ex.map(file_length, todo)):
+            if length is not None: db.execute('update files set duration=? where path=?', (length, p))
+    db.commit()
+    return len(todo)
 
 # ---------------------------------------------------------------- lite
 def lite(source, folder):
@@ -141,6 +170,7 @@ def lite(source, folder):
     print(f'{len(found)} media files; {len(todo)} to hash; {len(gone)} removed from index. Using {JOBS} jobs.', flush=True)
     res = hash_all(db, source, folder, todo)
     errs = sum(1 for m, e in res.values() if e)
+    fill_lengths(db, source, folder)
     print(f'Done: {len(res)} hashed, {errs} errors. Database: {DB}')
 
 # ---------------------------------------------------------------- audit

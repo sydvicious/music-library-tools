@@ -16,10 +16,14 @@ File layout (as of Music 1.7, macOS 27):
   max encrypted length (u32 @0x54). The payload after the header is AES-128-ECB encrypted up to
   that length (rounded down to 16 bytes), and the whole payload is zlib-compressed.
 Decoded content is a tree of tagged records: 4-byte tag, u32 header length, u32 total length.
-  'itma' track: persistent ID (u64 LE @16), followed by 'boma' fields
+  'itma' track: persistent ID (u64 LE @16), iCloud status (u8 @58, the same numbering as Music's
+      'cloud status': 0 unknown, 1 purchased, 2 matched, 3 uploaded, 4 ineligible, 5 removed,
+      6 error, 7 duplicate, 8 subscription, 9 no longer available), followed by 'boma' fields
   'boma' field: u32 total length @8, u32 subtype @12; strings have byte length @24 and data @36
       0x02 title  0x03 album  0x04 artist  0x05 genre  0x06 kind  0x0b location (UTF-8 URL)
       0x0c album artist  (other strings are UTF-16LE)
+      0x01 (384 bytes): the track's length in ms (u32 @176), the same as Music's 'duration'.
+      Matched and purchased tracks have a second 0x01 whose length is the catalog version's.
   'lpma' playlist: 'boma' 0xc8 name (UTF-16LE), 'boma' 0xda items, each an 'IPfa' with the
       track's persistent ID at +16. The first playlist ('####!####') is the master library.
       Music 1.7.3 (macOS 27.3) stores the master playlist's items as 'boma' 0xce / 'ipfa' instead,
@@ -78,12 +82,14 @@ def parse(b):
         hl, tl = struct.unpack_from('<II', b, i + 4)
         if tl < hl or i + tl > len(b): i += 4; continue
         pid = '%016X' % struct.unpack_from('<Q', b, i + 16)[0]
-        t = {'pid': pid}
+        t = {'pid': pid, 'cloud_status': b[i + 58]}
         for j, ln_, st in _fields(b, i + hl, i + tl):
             if st == 0x0b:
                 ln = struct.unpack_from('<I', b, j + 24)[0]; t['url'] = b[j+36:j+36+ln].decode('utf-8', 'replace')
             elif st in STRINGS:
                 ln = struct.unpack_from('<I', b, j + 24)[0]; t[STRINGS[st]] = b[j+36:j+36+ln].decode('utf-16-le', 'replace')
+            elif st == 0x01 and ln_ >= 180 and 'duration_ms' not in t:
+                t['duration_ms'] = struct.unpack_from('<I', b, j + 176)[0]
         tracks[pid] = t
         i += tl
     pls = []
@@ -114,10 +120,22 @@ def parse(b):
     return tracks, pls
 
 import re
-LOCAL_KIND = re.compile(r'^(AAC audio|MPEG audio|Purchased AAC|Matched AAC|Protected AAC|Apple Lossless|WAV|AIFF)')
+LOCAL_KIND = re.compile(r'^(AAC audio|MPEG audio|MPEG-4 audio|Purchased AAC|Matched AAC|Protected AAC|Apple Lossless|WAV|AIFF)')
+# iCloud statuses of Apple Music items. A pulled one can carry a plain 'AAC audio file' kind,
+# so the status, not the kind, says it was never your file.
+SUBSCRIPTION, NO_LONGER_AVAILABLE = 8, 9
+APPLE_MUSIC_STATUS = (SUBSCRIPTION, NO_LONGER_AVAILABLE)
+# Purchased, matched or uploaded: yours, whatever the kind says. Purchased extras (booklets,
+# iTunes LPs, which have no kind) aren't music, so they don't count.
+OWN_STATUS = (1, 2, 3)
+NOT_MUSIC = ('', 'PDF document', 'iTunes LP')
+
+def is_yours(kind, status):
+    if status in APPLE_MUSIC_STATUS: return False
+    return bool(LOCAL_KIND.match(kind)) or (status in OWN_STATUS and kind not in NOT_MUSIC)
 
 HEADER = ('path', 'size', 'modified', 'pid', 'location_type', 'cloud', 'drm', 'media_kind', 'kind',
-          'artist', 'album', 'title', 'visible')
+          'artist', 'album', 'title', 'cloud_status', 'duration', 'visible')
 
 def rows(tracks):
     clean = lambda v: (v or '').replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
@@ -127,10 +145,12 @@ def rows(tracks):
         elif t.get('url', '').startswith('http'): ltype = 'url'
         else: ltype = 'remote'
         # No local file: Apple Music items (incl. 'HLS media' downloads, music videos, booklets and
-        # blank-kind catalog entries) stream; a track whose kind says it was your own file is lost.
-        cloud = '0' if LOCAL_KIND.match(kind) else '1'
+        # blank-kind catalog entries) stream; your own track (see is_yours) is lost.
+        cloud = '0' if is_yours(kind, t.get('cloud_status')) else '1'
         yield (t['path'], '', '', t['pid'], ltype, cloud, '1' if kind.startswith('Protected') else '0', '',
                clean(kind), clean(t.get('artist')), clean(t.get('album')), clean(t.get('title')),
+               str(t['cloud_status']) if t.get('cloud_status') is not None else '',
+               f"{t['duration_ms'] / 1000:.3f}" if t.get('duration_ms') else '',
                '1' if t['visible'] else '0')
 
 def watch(new_pids):
