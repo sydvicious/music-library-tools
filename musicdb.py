@@ -4,6 +4,9 @@
   musicdb.py tracks [out.tsv]       one row per track (same columns as music-dump, plus 'visible')
   musicdb.py summary                counts: tracks, visible, ghosts, playlists
   musicdb.py playlists              playlist names and sizes
+  musicdb.py voice-memos [out.tsv]  the voice memos in this Mac's library, and memo files in its
+                                    media folder's 'Voice Memos' folders that the library doesn't list,
+                                    with their lengths
   musicdb.py missing                tracks whose file isn't on this Mac (what Music marks missing,
                                     found without playing anything); Apple Music, cleared Apple
                                     Music caches and iTunes LP bundles are left out
@@ -138,6 +141,49 @@ def is_yours(kind, status):
     return bool(LOCAL_KIND.match(kind)) or (status in OWN_STATUS and kind not in NOT_MUSIC)
 
 BUNDLE_KINDS = ('iTunes LP', 'iTunes Extras')
+def clean(v): return (v or '').replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
+
+UNTITLED_MEMO = re.compile(r'Memo( \d+)?$')
+
+def voice_memos(tracks):
+    """Voice memos in the library, sorted by path then title: genre Voice Memo, a file in a
+    'Voice Memos' folder, or a title like 'Memo' or 'Memo 2' (Music's name for an untitled one)."""
+    return sorted((t for t in tracks.values() if t['visible'] and (
+                       t.get('genre') == 'Voice Memo' or '/Voice Memos/' in t['path']
+                       or UNTITLED_MEMO.fullmatch(t.get('title', '')))),
+                  key=lambda t: (t['path'], t.get('title', '')))
+
+def file_length(path):
+    """Seconds, from macOS's afinfo, or None."""
+    r = subprocess.run(['/usr/bin/afinfo', path], capture_output=True, text=True)
+    m = re.search(r'estimated duration: ([\d.]+) sec', r.stdout)
+    return float(m.group(1)) if m else None
+
+def write_voice_memos(tracks, out):
+    memos = voice_memos(tracks)
+    inlib = {t['path'] for t in tracks.values() if t['path']}
+    paths = [t['path'] for t in tracks.values() if t['visible'] and t['path']]
+    root = os.path.commonpath(paths) if paths else ''
+    if root.count('/') < 3: root = os.path.expanduser('~/Music')
+    extra = []
+    for d, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if not x.endswith(('.movpkg', '.itlp'))]
+        if os.path.basename(d) == 'Voice Memos':
+            for f in files:
+                p = unicodedata.normalize('NFC', os.path.join(d, f))
+                if not f.startswith('.') and p not in inlib: extra.append(p)
+    out.write('where\tpid\ticloud_status\ttitle\tlength\tfile\tsize\tpath\n')
+    for t in memos:
+        there = bool(t['path']) and os.path.exists(t['path'])
+        length = t['duration_ms'] / 1000 if t.get('duration_ms') else (file_length(t['path']) if there else None)
+        out.write('\t'.join(['library', t['pid'], str(t.get('cloud_status', '')), clean(t.get('title')),
+                              f'{length:.3f}' if length else '', 'yes' if there else ('missing' if t['path'] else 'none'),
+                              str(os.path.getsize(t['path'])) if there else '', t['path']]) + '\n')
+    for p in sorted(extra):
+        length = file_length(p)
+        out.write('\t'.join(['disk only', '', '', os.path.splitext(os.path.basename(p))[0],
+                              f'{length:.3f}' if length else '', 'yes', str(os.path.getsize(p)), p]) + '\n')
+    return len(memos), len(extra)
 
 def missing_files(tracks, exists=os.path.exists):
     """Tracks in the library with a file location and no file there, sorted by path."""
@@ -151,7 +197,6 @@ HEADER = ('path', 'size', 'modified', 'pid', 'location_type', 'cloud', 'drm', 'm
           'artist', 'album', 'title', 'cloud_status', 'duration', 'visible')
 
 def rows(tracks):
-    clean = lambda v: (v or '').replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
     for t in tracks.values():
         kind = t.get('kind', '')
         if t['path']: ltype = 'file'
@@ -222,13 +267,17 @@ def watch(new_pids):
 if __name__ == '__main__':
     a = sys.argv[1:]
     if a and a[0] == 'watch': watch(a[1:]); sys.exit(0)
-    if not a or a[0] not in ('tracks', 'summary', 'playlists', 'missing'): sys.exit(__doc__)
+    if not a or a[0] not in ('tracks', 'summary', 'playlists', 'missing', 'voice-memos'): sys.exit(__doc__)
     b, mtime = decode()
     tracks, pls = parse(b)
     if a[0] == 'summary':
         vis = sum(t['visible'] for t in tracks.values())
         print(f"Library.musicdb saved {datetime.datetime.fromtimestamp(mtime):%Y-%m-%d %H:%M}: "
               f"{len(tracks)} track records, {vis} in the library, {len(tracks) - vis} ghosts, {len(pls)} playlists")
+    elif a[0] == 'voice-memos':
+        out = open(a[1], 'w', encoding='utf-8') if len(a) > 1 else sys.stdout
+        n, extra = write_voice_memos(tracks, out)
+        print(f'{n} voice memos in the library, {extra} more memo files on disk' + (f' -> {a[1]}' if len(a) > 1 else ''), file=sys.stderr)
     elif a[0] == 'missing':
         gone = missing_files(tracks)
         for t in gone:

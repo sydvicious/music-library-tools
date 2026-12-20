@@ -172,3 +172,37 @@ class MissingFiles(unittest.TestCase):
 
     def test_sorted_by_path(self):
         self.assertEqual(self.missing(self.t('/m/b.m4v', title='b'), self.t('/m/a.m4v', title='a')), ['a', 'b'])
+
+
+class VoiceMemos(unittest.TestCase):
+    """Voice memos in the library: genre Voice Memo, a file in a 'Voice Memos' folder, or a title
+    like Memo or Memo 2 (what Music names an untitled recording)."""
+
+    def t(self, pid, path='', genre='', title='x', visible=True):
+        return {'pid': pid, 'path': path, 'genre': genre, 'title': title, 'visible': visible, 'cloud_status': 0}
+
+    def memos(self, *tracks):
+        return [t['pid'] for t in M.voice_memos({t['pid']: t for t in tracks})]
+
+    def test_genre_voice_memo(self):
+        self.assertEqual(self.memos(self.t('A', '/m/Music/x/1.m4a', 'Voice Memo')), ['A'])
+
+    def test_a_file_in_a_voice_memos_folder(self):
+        self.assertEqual(self.memos(self.t('A', "/m/Music/Syd's iPhone/Voice Memos/1.m4a"), self.t('B', '/m/Voice Memos/2.m4a')), ['A', 'B'])
+
+    def test_untitled_memos(self):
+        self.assertEqual(sorted(self.memos(self.t('A', '/m/u/Memo.m4a', title='Memo'), self.t('B', '/m/u/Memo 1.m4a', title='Memo 1'))), ['A', 'B'])
+
+    def test_a_song_with_memo_in_its_name_is_not_one(self):
+        self.assertEqual(self.memos(self.t('A', '/m/x/Memories Are Made Of This.m4a', 'Pop', 'Memories Are Made Of This'),
+                                    self.t('B', '/m/x/Memo Blues.m4a', 'Jazz', 'Memo Blues')), [])
+
+    def test_a_memo_with_no_file_is_listed(self):
+        # an uploaded memo iCloud hasn't downloaded to this Mac
+        self.assertEqual(self.memos(self.t('A', '', 'Voice Memo')), ['A'])
+
+    def test_a_ghost_is_not_listed(self):
+        self.assertEqual(self.memos(self.t('A', '/m/Voice Memos/1.m4a', visible=False)), [])
+
+    def test_sorted_by_path_then_title(self):
+        self.assertEqual(self.memos(self.t('B', '/m/Voice Memos/b.m4a'), self.t('A', '/m/Voice Memos/a.m4a')), ['A', 'B'])

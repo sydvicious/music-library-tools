@@ -57,6 +57,7 @@ The `audio_hash` tests make short audio files, so they need `ffmpeg` and `ffprob
 | `export_library.js` | Drives File > Library > Export Library… through Accessibility actions (no keystrokes) |
 | `musicdb.py tracks\|summary\|playlists` | Reads Music's `Library.musicdb` directly (reverse-engineered; Music can be closed). Tracks not in the master library playlist are reported as ghost records |
 | `musicdb.py missing` | Lists the tracks whose file isn't on this Mac: what Music marks missing, found without playing anything. Leaves out Apple Music, cleared Apple Music caches and iTunes LP bundles. Needs only `musicdb.py`, so it runs on any of your Macs |
+| `musicdb.py voice-memos [out.tsv]` | Lists the voice memos in this Mac's library (genre Voice Memo, in a `Voice Memos` folder, or titled Memo, Memo 2…), and memo files in the media folder's `Voice Memos` folders that the library doesn't list, with lengths, iCloud status and whether the file is there. Needs only `musicdb.py` |
 | `musicdb.py watch [PID ...]` | Tracks whether given persistent IDs stay in the library; logs to `<data>/snapshots/watch.log` and notifies on change (run hourly by a launchd agent) |
 | `music_dump.swift` | Dumps the library through Apple's iTunesLibrary framework. Fast, but it reads a shared media library (TV and Books too) that can be stale, so the check uses the XML instead |
 
