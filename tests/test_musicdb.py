@@ -94,6 +94,53 @@ class CloudStatus(unittest.TestCase):
         self.assertEqual(cloud_column(track('MPEG-4 video file', M.SUBSCRIPTION)), '1')
 
 
+def header(account):
+    """The start of a decoded Library.musicdb: an 'hsma' record, then an 'hfma' record with the
+    signed-in account's ID at +92."""
+    hsma = bytearray(56); hsma[0:4] = b'hsma'; struct.pack_into('<I', hsma, 4, 56)
+    hfma = bytearray(160); hfma[0:4] = b'hfma'; struct.pack_into('<I', hfma, 4, 160)
+    struct.pack_into('<Q', hfma, 92, account)
+    return bytes(hsma + hfma)
+
+
+class Account(unittest.TestCase):
+    """The Apple Account Music is signed in to, from the library's header."""
+
+    def test_reads_the_account(self):
+        self.assertEqual(M.account(header(12345678) + blob(0xAB, 3)), '12345678')
+
+    def test_no_account_is_zero(self):
+        self.assertEqual(M.account(header(0) + blob(0xAB, 3)), '0')
+
+    def test_an_unfamiliar_header_is_unknown(self):
+        self.assertIsNone(M.account(blob(0xAB, 3)))
+
+    def test_a_header_cut_short_is_unknown(self):
+        self.assertIsNone(M.account(header(12345678)[:100]))
+
+
+class Hidden(unittest.TestCase):
+    """Music keeps some tracks in the library but doesn't show them: +34 of the 'itma' record is 1."""
+
+    def blob(self, flag):
+        b = bytearray(blob(0xAB, 2)); b[b.find(b'itma') + 34] = flag
+        return bytes(b)
+
+    def test_parse_reads_the_flag(self):
+        for flag, hidden in ((1, True), (0, False)):
+            tracks, _ = M.parse(self.blob(flag))
+            self.assertIs(tracks['00000000000000AB']['hidden'], hidden)
+
+    def test_a_hidden_track_is_still_in_the_library(self):
+        tracks, _ = M.parse(self.blob(1))
+        self.assertTrue(tracks['00000000000000AB']['visible'])
+
+    def test_rows_give_the_flag(self):
+        self.assertEqual(column(track('HLS media', 2, hidden=True), 'hidden'), '1')
+        self.assertEqual(column(track('HLS media', 2, hidden=False), 'hidden'), '0')
+        self.assertEqual(column(track('HLS media', 2), 'hidden'), '0')
+
+
 class Length(unittest.TestCase):
     """Music's length for a track is the first 'boma' 0x01 field's u32 at +176, in milliseconds.
     Matched and purchased tracks carry a second 0x01 field with the catalog version's length."""

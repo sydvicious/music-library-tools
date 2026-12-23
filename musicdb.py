@@ -22,9 +22,11 @@ File layout (as of Music 1.7, macOS 27):
   max encrypted length (u32 @0x54). The payload after the header is AES-128-ECB encrypted up to
   that length (rounded down to 16 bytes), and the whole payload is zlib-compressed.
 Decoded content is a tree of tagged records: 4-byte tag, u32 header length, u32 total length.
+  'hfma' (inside the first 'hsma'): the Apple Account Music is signed in to (its numeric ID, u64 LE @92).
   'itma' track: persistent ID (u64 LE @16), iCloud status (u8 @58, the same numbering as Music's
       'cloud status': 0 unknown, 1 purchased, 2 matched, 3 uploaded, 4 ineligible, 5 removed,
-      6 error, 7 duplicate, 8 subscription, 9 no longer available), followed by 'boma' fields
+      6 error, 7 duplicate, 8 subscription, 9 no longer available), hidden flag (u8 @34: 1 for a
+      track that is in the library but that Music doesn't show), followed by 'boma' fields
   'boma' field: u32 total length @8, u32 subtype @12; strings have byte length @24 and data @36
       0x02 title  0x03 album  0x04 artist  0x05 genre  0x06 kind  0x0b location (UTF-8 URL)
       0x0c album artist  (other strings are UTF-16LE)
@@ -69,6 +71,14 @@ def decode(path=None):
     if r.returncode != 0: raise RuntimeError('openssl failed: ' + r.stderr.decode()[:200])
     return zlib.decompress(r.stdout + pay[n:]), os.path.getmtime(path)
 
+def account(b):
+    """The numeric ID of the Apple Account Music is signed in to, as a string ('0' if there is none), or
+    None if the header isn't laid out as expected. This is the App Store/Music account, not iCloud's."""
+    if b[:4] != b'hsma' or len(b) < 8: return None
+    i = struct.unpack_from('<I', b, 4)[0]
+    if b[i:i+4] != b'hfma' or len(b) < i + 100: return None
+    return str(struct.unpack_from('<Q', b, i + 92)[0])
+
 def _fields(b, start, end):
     j = start
     while j < end and b[j:j+4] == b'boma':
@@ -88,7 +98,7 @@ def parse(b):
         hl, tl = struct.unpack_from('<II', b, i + 4)
         if tl < hl or i + tl > len(b): i += 4; continue
         pid = '%016X' % struct.unpack_from('<Q', b, i + 16)[0]
-        t = {'pid': pid, 'cloud_status': b[i + 58]}
+        t = {'pid': pid, 'cloud_status': b[i + 58], 'hidden': b[i + 34] == 1}
         for j, ln_, st in _fields(b, i + hl, i + tl):
             if st == 0x0b:
                 ln = struct.unpack_from('<I', b, j + 24)[0]; t['url'] = b[j+36:j+36+ln].decode('utf-8', 'replace')
@@ -194,7 +204,7 @@ def missing_files(tracks, exists=os.path.exists):
                   key=lambda t: t['path'])
 
 HEADER = ('path', 'size', 'modified', 'pid', 'location_type', 'cloud', 'drm', 'media_kind', 'kind',
-          'artist', 'album', 'title', 'cloud_status', 'duration', 'visible')
+          'artist', 'album', 'title', 'cloud_status', 'duration', 'hidden', 'visible')
 
 def rows(tracks):
     for t in tracks.values():
@@ -209,6 +219,7 @@ def rows(tracks):
                clean(kind), clean(t.get('artist')), clean(t.get('album')), clean(t.get('title')),
                str(t['cloud_status']) if t.get('cloud_status') is not None else '',
                f"{t['duration_ms'] / 1000:.3f}" if t.get('duration_ms') else '',
+               '1' if t.get('hidden') else '0',
                '1' if t['visible'] else '0')
 
 def watch(new_pids):

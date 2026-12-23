@@ -102,7 +102,7 @@ and Music keeps whatever case a path had when the track was added.
 agent that opens it at 3:00 AM. The app opens Music in the background if needed (then waits 15
 minutes so it can sync and save its database), runs `library-check --notify`, which compares the library with the previous night. Whenever anything of yours is
 wrong (a track `missing`, `cloud-only`, `removed-by-music`, sharing its file with another track (`shared-file`) or a different length
-from its file (`wrong-length`), or an Apple Music copy of a recording you own (`apple-music-duplicate`), or a file gone along with its track) or the check fails,
+from its file (`wrong-length`), or an Apple Music copy of a recording you own (`apple-music-duplicate`), or a file gone along with its track), or Music is signed in to a different Apple Account than the night before, or the check fails,
 a window stays on screen until you dismiss it (a notification could be silenced by Focus). It lists every
 current problem, every night until it is fixed; what is new since the previous night comes first, marked NEW.
 The window names the first 8 and counts the rest; the email names every one. Its Show Details opens the day's Sync Check report. When everything is in sync it is silent. Apple Music
@@ -110,7 +110,9 @@ items (Music's iCloud status "subscription" or "no longer available") are never 
 A track whose iCloud status is purchased, matched or uploaded always is, whatever its kind, unless
 it is a booklet or iTunes LP. To get alerts by email too, set
 `alert_email` to your Gmail address in config.json and store an app password (see `email_alert` in `sync_check.py`).
-Each loss gets a folder in
+An account change is reported once, the first night it is seen, ahead of everything else; the account is the App Store/Music
+one, read from Music's database, not the Mac's iCloud account. A track that Music starts hiding (it stays in the library
+but Music no longer shows it) is reported once too, as `hidden by Music`. Each loss gets a folder in
 `<data>/breakages/` with the manifest before, the manifest after, and the list of losses. Output is appended to
 `<data>/snapshots/library-check.log`. Snapshot TSVs older than 14 days are deleted.
 

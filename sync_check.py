@@ -112,7 +112,7 @@ def snapshot_music_xml(xml, out=None):
 
 def snapshot_musicdb(out=None):
     """Music's library database read directly (musicdb.py): visible tracks only, same columns as the
-    XML snapshot. Returns (tsv path, ghost count, database save time)."""
+    XML snapshot. Returns (tsv path, ghost count, database save time, Apple Account ID or None)."""
     import musicdb
     b, mtime = musicdb.decode()
     tracks, pls = musicdb.parse(b)
@@ -124,7 +124,7 @@ def snapshot_musicdb(out=None):
     for r in allrows:
         if r[-1] != '1' and r[0]: GHOSTS[pkey(r[0])] = dict(zip(musicdb.HEADER, r))
     path = write_sorted(rows, musicdb.HEADER[:-1], out or os.path.join(SNAPS, f'music-db-{stamp()}.tsv'))
-    return path, ghosts, mtime
+    return path, ghosts, mtime, musicdb.account(b)
 
 LAST_REPORT = []   # rows of the latest merge report: (class, path, present, pid, detail)
 GHOSTS = {}   # path key -> deleted Music record, filled by snapshot_musicdb
@@ -315,18 +315,37 @@ STATE = os.path.join(SNAPS, 'last-state.json')
 BREAKAGES = os.path.join(C.DATA, 'breakages')     # <date-time>/before.tsv, after.tsv, losses.tsv per loss; never cleaned up
 ALERT_CLASSES = ('missing', 'removed-by-music', 'cloud-only', 'shared-file', 'wrong-length', 'apple-music-duplicate')
 
-def make_state(db_tsv, music_tsv, report):
+ACCOUNT_CHANGED = 'Apple Account changed'
+HIDDEN = 'hidden by Music'
+
+def make_state(db_tsv, music_tsv, report, account=None):
     rd = lambda p: csv.DictReader(open(p, encoding='utf-8', newline=''), delimiter='\t', quoting=csv.QUOTE_NONE)
     return {'when': f'{datetime.datetime.now():%Y-%m-%d %H:%M}',
             'files': {r['path']: r['audio_md5'] for r in rd(db_tsv)},
             # Your own tracks only; Apple Music items (cloud = 1) come and go.
             'tracks': {r['pid']: [r['path'], describe(r)] for r in rd(music_tsv) if r['cloud'] == '0'},
+            # Still needed to tell a track that is gone from one that only stopped counting as yours.
+            'not_yours': {r['pid']: r['path'] for r in rd(music_tsv) if r['cloud'] != '0' and r['path']},
+            # In the library, but Music doesn't show them. Whatever their kind, unless they are Apple Music's.
+            'hidden': {r['pid']: [r['path'], describe(r)] for r in rd(music_tsv)
+                       if r.get('hidden') == '1' and r.get('cloud_status') not in APPLE_MUSIC_STATUS},
+            'account': account,   # the Apple Account Music is signed in to; None if unknown
             'problems': [[r[0], r[1], r[3], r[4]] for r in report if r[0] in ALERT_CLASSES]}
+
+def account_change(old, new):
+    """What to say if Music is signed in to another Apple Account than it was, or None. IDs of None are unknown."""
+    if old is None or new is None or old == new: return None
+    name = lambda a: 'signed out' if a == '0' else f'signed in to the account whose ID ends in {a[-4:]}'
+    return (f'Music was {name(old)}; it is now {name(new)}. If you didn\'t mean to change it, sign back in, and '
+            "don't merge or sync the library until you have. Apple Music items and iCloud "
+            'statuses belong to the account, so they change with it.')
 
 def find_losses(old, new):
     """[(what, path, detail)] for everything in `old` that is gone or newly broken in `new`."""
     key = lambda p: pkey(p).decode('utf-8')
     losses = []
+    change = account_change(old.get('account'), new.get('account'))
+    if change: losses.append((ACCOUNT_CHANGED, '', change))   # first: it can explain the rest
     files = {key(p) for p in new['files']}; hashes = {h for h in new['files'].values() if h}
     for p, h in old['files'].items():
         if key(p) not in files:
@@ -336,7 +355,10 @@ def find_losses(old, new):
     track_paths = {key(p) for p, _ in new['tracks'].values() if p}
     for pid, (p, d) in old['tracks'].items():
         # A re-added track has a new ID but the same file.
-        if pid not in new['tracks'] and not (p and key(p) in track_paths): losses.append(('track gone from Music', p, d))
+        # One whose iCloud status was cleared can stop counting as yours, but Music still has it.
+        if pid not in new['tracks'] and not (p and key(p) in track_paths) and not new.get('not_yours', {}).get(pid): losses.append(('track gone from Music', p, d))
+    if 'hidden' in old:   # a state saved before this was recorded can't say what is newly hidden
+        losses += [(HIDDEN, p, d) for pid, (p, d) in new.get('hidden', {}).items() if pid not in old['hidden']]
     known = {(c, pid or key(p)) for c, p, pid, _ in old['problems']}
     for c, p, pid, d in new['problems']:
         if (c, pid or key(p)) not in known: losses.append(('new problem: ' + c, p, d))
@@ -373,6 +395,7 @@ def nightly_alert(problems, losses, since=None, limit=8):
     more = f'\n…and {len(items) - len(shown)} more' if len(shown) < len(items) else ''
     title = (f'Music library: {len(new_items)} new problem(s), {len(items)} in all' if new_items
              else f'Music library: {len(items)} track(s) still need fixing')
+    if kinds[ACCOUNT_CHANGED]: title = "Music library: Music's Apple Account changed"
     return title, f'{head}\n\n' + '\n'.join(shown) + more
 
 def report_losses(new):
@@ -382,6 +405,8 @@ def report_losses(new):
         with open(STATE, encoding='utf-8') as f: old = json.load(f)
     except FileNotFoundError: old = None
     losses = find_losses(old, new) if old else []
+    # Unknown tonight: keep the last known account, so that a change is still noticed later.
+    if old and new.get('account') is None: new['account'] = old.get('account')
     details = None
     if losses:
         folder = os.path.join(BREAKAGES, f'{datetime.datetime.now():%Y-%m-%d-%H%M%S}'); os.makedirs(folder)
@@ -424,7 +449,7 @@ def library_check(xml=None, export=False, do_notify=False, use_musicdb=False):
         say(f'Music XML: {xml} ({xml_age:.0f} min old)')
     if use_musicdb:
         try:
-            mtsv, ghosts, saved = snapshot_musicdb()
+            mtsv, ghosts, saved, account = snapshot_musicdb()
         except Exception as e:
             msg = f'Reading Library.musicdb failed ({e}); the format may have changed'
             say(msg); notes.append('musicdb unreadable')
@@ -452,7 +477,7 @@ def library_check(xml=None, export=False, do_notify=False, use_musicdb=False):
         counts = merge(LIBRARY, snapshot_disk(LIBRARY), snapshot_db('library'), snapshot_music_xml(xml))
         if xml_age > 60: notes.append(f'Music export failed; used the library XML from {xml_age/60:.0f} h ago')
     if do_notify and use_musicdb and mtsv:
-        state = make_state(dbtsv, mtsv, LAST_REPORT)
+        state = make_state(dbtsv, mtsv, LAST_REPORT, account)
         losses, details, since = report_losses(state)
         say(f'Compared with the previous night: {len(losses)} loss(es)')
         # One window a night with every problem in it, new or not.

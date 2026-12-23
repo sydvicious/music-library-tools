@@ -82,6 +82,149 @@ class NightlyAlert(unittest.TestCase):
         self.assertIn('file gone 1', msg)
 
 
+def state(tracks=(), account=None, elsewhere=()):
+    """A nightly state: `tracks` are yours, `elsewhere` are paths Music has but doesn't count as yours."""
+    return {'when': '2026-12-22 03:00', 'files': {}, 'problems': [], 'account': account,
+            'tracks': {p: [f'/x/{p}.m4v', f'Artist — {p}'] for p in tracks},
+            'not_yours': {p: f'/x/{p}.m4v' for p in elsewhere}}
+
+
+class AccountChange(unittest.TestCase):
+    """Music signed in to another Apple Account since the night before."""
+
+    def changes(self, old, new):
+        return [l for l in S.find_losses(old, new) if l[0] == S.ACCOUNT_CHANGED]
+
+    def test_another_account_is_reported_with_the_end_of_each_id(self):
+        (_, path, detail), = self.changes(state(account='11112222'), state(account='33334444'))
+        self.assertEqual(path, '')
+        self.assertIn('2222', detail); self.assertIn('4444', detail)
+        self.assertNotIn('11112222', detail); self.assertNotIn('33334444', detail)
+
+    def test_signing_out_is_reported(self):
+        (_, _, detail), = self.changes(state(account='11112222'), state(account='0'))
+        self.assertIn('signed out', detail)
+
+    def test_the_same_account_is_not(self):
+        self.assertEqual(self.changes(state(account='11112222'), state(account='11112222')), [])
+
+    def test_an_unknown_account_is_not(self):
+        self.assertEqual(self.changes(state(account='11112222'), state(account=None)), [])
+        self.assertEqual(self.changes(state(account=None), state(account='11112222')), [])
+
+    def test_a_state_saved_before_accounts_were_recorded_still_compares(self):
+        old = state(['A'], account='11112222'); del old['account'], old['not_yours']
+        self.assertEqual(S.find_losses(old, state(['A'], account='11112222')), [])
+
+    def test_it_comes_before_every_other_loss(self):
+        losses = S.find_losses(state(['A'], account='11112222'), state(account='33334444'))
+        self.assertEqual([l[0] for l in losses], [S.ACCOUNT_CHANGED, 'track gone from Music'])
+
+    def test_the_alert_leads_with_it(self):
+        losses = S.find_losses(state(['A'], account='11112222'), state(account='33334444'))
+        title, msg = S.nightly_alert(STANDING, losses)
+        self.assertIn('Apple Account', title)
+        self.assertTrue(msg.split('\n\n', 1)[1].startswith('NEW ' + S.ACCOUNT_CHANGED), msg)
+        self.assertIn('missing 9', msg)
+
+    def test_the_alert_is_raised_with_nothing_else_wrong(self):
+        losses = S.find_losses(state(account='11112222'), state(account='33334444'))
+        self.assertIsNotNone(S.nightly_alert([], losses))
+
+
+class TrackGone(unittest.TestCase):
+
+    def test_a_track_not_in_music_is_gone(self):
+        self.assertEqual([l[0] for l in S.find_losses(state(['A']), state())], ['track gone from Music'])
+
+    def test_a_track_music_still_has_is_not_gone_when_it_stops_counting_as_yours(self):
+        # A sign-in to another account clears every iCloud status, and a video or HLS download
+        # only counts as yours by its status.
+        self.assertEqual(S.find_losses(state(['A']), state(elsewhere=['A'])), [])
+
+    def test_one_that_no_longer_names_its_file_is_gone(self):
+        new = state(elsewhere=['A']); new['not_yours']['A'] = ''
+        self.assertEqual([l[0] for l in S.find_losses(state(['A']), new)], ['track gone from Music'])
+
+
+class HiddenTrack(unittest.TestCase):
+    """A track Music has stopped showing, though it is still in its library."""
+
+    def night(self, hidden=(), **kw):
+        return {**state(**kw), 'hidden': {p: [f'/x/{p}.m4v', f'Artist — {p}'] for p in hidden}}
+
+    def test_a_newly_hidden_track_is_reported(self):
+        losses = S.find_losses(self.night(tracks=['A']), self.night(tracks=['A'], hidden=['A']))
+        self.assertEqual(losses, [(S.HIDDEN, '/x/A.m4v', 'Artist — A')])
+
+    def test_one_that_also_stops_counting_as_yours_is_reported_once_as_hidden(self):
+        # What signing in to another account does to a matched or purchased HLS download.
+        losses = S.find_losses(self.night(tracks=['A']), self.night(elsewhere=['A'], hidden=['A']))
+        self.assertEqual([l[0] for l in losses], [S.HIDDEN])
+
+    def test_one_already_hidden_is_not_reported_again(self):
+        self.assertEqual(S.find_losses(self.night(hidden=['A']), self.night(hidden=['A'])), [])
+
+    def test_one_shown_again_is_not_a_loss(self):
+        self.assertEqual(S.find_losses(self.night(hidden=['A']), self.night(tracks=['A'])), [])
+
+    def test_a_state_saved_before_hidden_tracks_were_recorded_reports_none(self):
+        self.assertEqual(S.find_losses(state(['A']), self.night(tracks=['A'], hidden=['A'])), [])
+
+    def test_the_alert_counts_and_names_them(self):
+        losses = S.find_losses(self.night(), self.night(hidden=['A', 'B']))
+        title, msg = S.nightly_alert([], losses)
+        self.assertIn('2 new', title)
+        self.assertIn(f'{S.HIDDEN} 2', msg)
+        self.assertIn(f'NEW {S.HIDDEN}: A.m4v', msg)
+
+
+class SavedState(unittest.TestCase):
+    """What a nightly run keeps for the next one."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup)
+        for name, value in (('STATE', os.path.join(td.name, 'state.json')), ('BREAKAGES', os.path.join(td.name, 'breakages'))):
+            self.addCleanup(setattr, S, name, getattr(S, name)); setattr(S, name, value)
+        self.dir = td.name
+
+    def test_make_state_keeps_the_account_and_what_isnt_yours(self):
+        import musicdb
+        db, music = os.path.join(self.dir, 'db.tsv'), os.path.join(self.dir, 'music.tsv')
+        open(db, 'w').write('path\taudio_md5\n')
+        row = lambda pid, cloud: '\t'.join(dict(path=f'/x/{pid}.m4v', pid=pid, cloud=cloud).get(c, '') for c in musicdb.HEADER[:-1])
+        open(music, 'w').write('\n'.join(['\t'.join(musicdb.HEADER[:-1]), row('A', '0'), row('B', '1')]) + '\n')
+        s = S.make_state(db, music, [], '11112222')
+        self.assertEqual(s['account'], '11112222')
+        self.assertEqual(list(s['tracks']), ['A'])
+        self.assertEqual(s['not_yours'], {'B': '/x/B.m4v'})
+        self.assertEqual(s['hidden'], {})
+
+    def test_make_state_keeps_hidden_tracks_but_not_apple_music_ones(self):
+        import musicdb
+        db, music = os.path.join(self.dir, 'db.tsv'), os.path.join(self.dir, 'music.tsv')
+        with open(db, 'w') as f: f.write('path\taudio_md5\n')
+        cols = musicdb.HEADER[:-1]
+        row = lambda **v: '\t'.join(v.get(c, '') for c in cols)
+        with open(music, 'w') as f:
+            f.write('\n'.join(['\t'.join(cols),
+                               row(pid='A', path='/x/A.movpkg', cloud='1', hidden='1', cloud_status='2'),
+                               row(pid='B', path='/x/B.movpkg', cloud='1', hidden='1', cloud_status='8'),
+                               row(pid='C', path='/x/C.m4a', cloud='0', hidden='0', cloud_status='3')]) + '\n')
+        self.assertEqual(list(S.make_state(db, music, [])['hidden']), ['A'])
+
+    def test_a_change_is_still_caught_after_a_night_when_the_account_was_unknown(self):
+        S.report_losses(state(account='11112222'))
+        S.report_losses(state(account=None))
+        losses, _, _ = S.report_losses(state(account='33334444'))
+        self.assertEqual([l[0] for l in losses], [S.ACCOUNT_CHANGED])
+
+    def test_a_change_is_reported_once(self):
+        S.report_losses(state(account='11112222'))
+        self.assertEqual(len(S.report_losses(state(account='33334444'))[0]), 1)
+        self.assertEqual(S.report_losses(state(account='33334444'))[0], [])
+
+
 class MergeCase(unittest.TestCase):
     """Runs merge() on small disk, database and Music snapshots written to a temporary folder."""
 
