@@ -340,6 +340,23 @@ def account_change(old, new):
             "don't merge or sync the library until you have. Apple Music items and iCloud "
             'statuses belong to the account, so they change with it.')
 
+def library_ids(state):
+    return {pid for k in ('tracks', 'not_yours', 'hidden') for pid in state.get(k, {})}
+
+def renumbered(old, new, old_ids, new_ids):
+    """The IDs in `old` and in `new` that are the same items under new IDs, as (set, set). Music gives a track
+    a new ID when its database is restored or it signs out and in. Both map IDs to descriptions; the other two
+    are every ID in the library then and now. An ID in both libraries is a track that kept its ID, so it never
+    matches. Items described alike match one for one, so one more than before is left over."""
+    gone = {}
+    for pid, what in old.items():
+        if what and pid not in new and pid not in new_ids: gone.setdefault(what, []).append(pid)
+    was, now = set(), set()
+    for pid, what in new.items():
+        if pid not in old and pid not in old_ids and gone.get(what):
+            was.add(gone[what].pop()); now.add(pid)
+    return was, now
+
 def find_losses(old, new):
     """[(what, path, detail)] for everything in `old` that is gone or newly broken in `new`."""
     key = lambda p: pkey(p).decode('utf-8')
@@ -352,16 +369,25 @@ def find_losses(old, new):
             # Same audio elsewhere in the library: moved, renamed, or one copy of a duplicate.
             if h and h in hashes: continue
             losses.append(('file gone', p, ''))
+    old_ids, new_ids = library_ids(old), library_ids(new)
     track_paths = {key(p) for p, _ in new['tracks'].values() if p}
+    # Only tracks with no file: one that had a file is recognized by its path, or it is a loss.
+    no_file = lambda s: {pid: d for pid, (p, d) in s['tracks'].items() if not p}
+    kept, _ = renumbered(no_file(old), no_file(new), old_ids, new_ids)
     for pid, (p, d) in old['tracks'].items():
         # A re-added track has a new ID but the same file.
         # One whose iCloud status was cleared can stop counting as yours, but Music still has it.
-        if pid not in new['tracks'] and not (p and key(p) in track_paths) and not new.get('not_yours', {}).get(pid): losses.append(('track gone from Music', p, d))
+        if pid not in new['tracks'] and pid not in kept and not (p and key(p) in track_paths) and not new.get('not_yours', {}).get(pid): losses.append(('track gone from Music', p, d))
     if 'hidden' in old:   # a state saved before this was recorded can't say what is newly hidden
-        losses += [(HIDDEN, p, d) for pid, (p, d) in new.get('hidden', {}).items() if pid not in old['hidden']]
+        what = lambda s: {pid: d for pid, (_, d) in s.get('hidden', {}).items()}
+        _, same = renumbered(what(old), what(new), old_ids, new_ids)
+        losses += [(HIDDEN, p, d) for pid, (p, d) in new.get('hidden', {}).items() if pid not in old['hidden'] and pid not in same]
     known = {(c, pid or key(p)) for c, p, pid, _ in old['problems']}
+    of_class = lambda s, cls: {pid: d for c, _, pid, d in s['problems'] if c == cls and pid}
+    same = {(c, pid) for c in ALERT_CLASSES
+            for pid in renumbered(of_class(old, c), of_class(new, c), old_ids, new_ids)[1]}
     for c, p, pid, d in new['problems']:
-        if (c, pid or key(p)) not in known: losses.append(('new problem: ' + c, p, d))
+        if (c, pid or key(p)) not in known and (c, pid) not in same: losses.append(('new problem: ' + c, p, d))
     return losses
 
 def write_state_manifest(state, out):
@@ -381,13 +407,15 @@ def nightly_alert(problems, losses, since=None, limit=8):
     `problems` is a state's 'problems' list; `losses` is what find_losses found since the previous night
     (`since`). What is new comes first, marked NEW, so a problem is raised every night until it is fixed.
     The message names `limit` of them and counts the rest; limit=None names them all (for the email)."""
-    fresh = {(w[len(NEW_PROBLEM):], p, d) for w, p, d in losses if w.startswith(NEW_PROBLEM)}
+    fresh = Counter((w[len(NEW_PROBLEM):], p, d) for w, p, d in losses if w.startswith(NEW_PROBLEM))
     gone = [l for l in losses if not l[0].startswith(NEW_PROBLEM)]   # gone along with their tracks: in no problem row
     if not problems and not gone: return None
-    is_new = lambda p: (p[0], p[1], p[3]) in fresh
-    new_items = list(dict.fromkeys([f'NEW {w}: {os.path.basename(p) or d}' for w, p, d in gone] +
-                                   ['NEW ' + (p[3] or p[1]) for p in problems if is_new(p)]))
-    items = new_items + [p[3] or p[1] for p in problems if not is_new(p)]
+    new_items, old_items = [f'NEW {w}: {os.path.basename(p) or d}' for w, p, d in gone], []
+    for c, p, _, d in problems:
+        # Problems can be described alike, so only as many are new as find_losses found.
+        if fresh[c, p, d]: fresh[c, p, d] -= 1; new_items.append('NEW ' + (d or p))
+        else: old_items.append(d or p)
+    items = new_items + old_items
     kinds = Counter(p[0] for p in problems); kinds.update(w for w, _, _ in gone)
     head = ', '.join(f'{k} {n}' for k, n in kinds.items())
     if new_items and since: head = f'New since {since}: {len(new_items)}. ' + head

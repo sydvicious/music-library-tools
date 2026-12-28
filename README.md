@@ -112,7 +112,8 @@ it is a booklet or iTunes LP. To get alerts by email too, set
 `alert_email` to your Gmail address in config.json and store an app password (see `email_alert` in `sync_check.py`).
 An account change is reported once, the first night it is seen, ahead of everything else; the account is the App Store/Music
 one, read from Music's database, not the Mac's iCloud account. A track that Music starts hiding (it stays in the library
-but Music no longer shows it) is reported once too, as `hidden by Music`. Each loss gets a folder in
+but Music no longer shows it) is reported once too, as `hidden by Music`. Music gives tracks new IDs when its database is restored or it
+signs out and in; a problem, hidden track or track with no file that only has a new ID (same artist, album, title and kind) is not new. Each loss gets a folder in
 `<data>/breakages/` with the manifest before, the manifest after, and the list of losses. Output is appended to
 `<data>/snapshots/library-check.log`. Snapshot TSVs older than 14 days are deleted.
 

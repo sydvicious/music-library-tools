@@ -81,6 +81,25 @@ class NightlyAlert(unittest.TestCase):
         self.assertIn('NEW file gone: 01 Song.m4a', msg)
         self.assertIn('file gone 1', msg)
 
+    def test_two_described_alike_are_two_when_only_one_is_new(self):
+        old, fresh = problem('cloud-only', 1), problem('cloud-only', 1); fresh[2] = 'other-id'
+        title, msg = S.nightly_alert([old, fresh], [new_problem(fresh)])
+        self.assertIn('1 new problem(s), 2 in all', title)
+        self.assertEqual(msg.split('\n\n', 1)[1].splitlines(), ['NEW ' + fresh[3], old[3]])
+
+    def test_two_described_alike_are_two_when_both_are_new(self):
+        pair = [problem('cloud-only', 1), problem('cloud-only', 1)]; pair[1][2] = 'other-id'
+        title, msg = S.nightly_alert(pair, [new_problem(p) for p in pair], since='yesterday')
+        self.assertIn('2 new problem(s), 2 in all', title)
+        self.assertIn('New since yesterday: 2.', msg)
+        self.assertEqual(msg.count('NEW ' + pair[0][3]), 2)
+
+    def test_two_lost_files_with_the_same_name_are_two(self):
+        gone = [('file gone', f'/x/Artist/{a}/01 Intro.m4a', '') for a in ('One', 'Two')]
+        title, msg = S.nightly_alert([], gone)
+        self.assertIn('2 new problem(s), 2 in all', title)
+        self.assertEqual(msg.count('NEW file gone: 01 Intro.m4a'), 2)
+
 
 def state(tracks=(), account=None, elsewhere=()):
     """A nightly state: `tracks` are yours, `elsewhere` are paths Music has but doesn't count as yours."""
@@ -177,6 +196,62 @@ class HiddenTrack(unittest.TestCase):
         self.assertIn('2 new', title)
         self.assertIn(f'{S.HIDDEN} 2', msg)
         self.assertIn(f'NEW {S.HIDDEN}: A.m4v', msg)
+
+
+class NewId(unittest.TestCase):
+    """Restoring Music's database, or signing out and in, gives the same track a new ID. That alone is not news."""
+    WHAT = 'Artist — Album — Song [Purchased AAC audio file]'
+
+    def night(self, problems=(), hidden=(), tracks=()):
+        """Each is an ID, for a track with no file; all of them are described alike."""
+        return {**state(), 'problems': [['cloud-only', '', p, self.WHAT] for p in problems],
+                'hidden': {p: ['', self.WHAT] for p in hidden}, 'tracks': {p: ['', self.WHAT] for p in tracks}}
+
+    def whats(self, old, new):
+        return [l[0] for l in S.find_losses(old, new)]
+
+    def test_an_old_problem_is_not_new(self):
+        self.assertEqual(self.whats(self.night(problems=['A']), self.night(problems=['B'])), [])
+
+    def test_a_second_one_like_it_is_new(self):
+        self.assertEqual(self.whats(self.night(problems=['A']), self.night(problems=['B', 'C'])), ['new problem: cloud-only'])
+        self.assertEqual(self.whats(self.night(problems=['A']), self.night(problems=['A', 'B'])), ['new problem: cloud-only'])
+
+    def test_another_kind_of_problem_is_new(self):
+        new = self.night(problems=['B']); new['problems'][0][0] = 'missing'
+        self.assertEqual(self.whats(self.night(problems=['A']), new), ['new problem: missing'])
+
+    def test_a_problem_with_a_track_already_in_the_library_is_new(self):
+        # B is not A with a new ID: it was there the night before, with nothing wrong.
+        old = self.night(problems=['A'], tracks=['A', 'B'])
+        self.assertIn('new problem: cloud-only', self.whats(old, self.night(problems=['B'], tracks=['B'])))
+
+    def test_a_problem_is_new_if_the_old_track_is_still_in_the_library(self):
+        # A was fixed and kept its ID, so B is another track.
+        old, new = self.night(problems=['A'], tracks=['A']), self.night(problems=['B'], tracks=['A', 'B'])
+        self.assertEqual(self.whats(old, new), ['new problem: cloud-only'])
+
+    def test_a_problem_with_no_description_is_new(self):
+        old, new = self.night(problems=['A']), self.night(problems=['B'])
+        old['problems'][0][3] = new['problems'][0][3] = ''
+        self.assertEqual(self.whats(old, new), ['new problem: cloud-only'])
+
+    def test_a_track_already_hidden_is_not_newly_hidden(self):
+        self.assertEqual(self.whats(self.night(hidden=['A']), self.night(hidden=['B'])), [])
+
+    def test_a_second_hidden_one_like_it_is_reported(self):
+        self.assertEqual(self.whats(self.night(hidden=['A']), self.night(hidden=['B', 'C'])), [S.HIDDEN])
+
+    def test_a_track_with_no_file_is_not_gone(self):
+        self.assertEqual(self.whats(self.night(tracks=['A']), self.night(tracks=['B'])), [])
+
+    def test_one_of_two_alike_with_no_file_is_gone(self):
+        self.assertEqual(self.whats(self.night(tracks=['A', 'B']), self.night(tracks=['C'])), ['track gone from Music'])
+        self.assertEqual(self.whats(self.night(tracks=['A', 'B']), self.night(tracks=['B'])), ['track gone from Music'])
+
+    def test_a_track_that_had_a_file_is_still_gone(self):
+        old = self.night(tracks=['A']); old['tracks']['A'][0] = '/x/A.m4a'
+        self.assertEqual(self.whats(old, self.night(tracks=['B'])), ['track gone from Music'])
 
 
 class SavedState(unittest.TestCase):
